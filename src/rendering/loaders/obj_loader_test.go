@@ -1,45 +1,16 @@
 /******************************************************************************/
 /* obj_loader_test.go                                                         */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package loaders
 
 import (
+	"testing"
+
 	"kaijuengine.com/engine/assets"
 	"kaijuengine.com/matrix"
-	"testing"
 )
 
 func TestObjDecipherLine(t *testing.T) {
@@ -202,5 +173,74 @@ f 1/1/1 2/2/2 3/3/3`
 	}
 	if len(mesh.Indexes) != 3 {
 		t.Fatalf("mesh should contain 3 indexes, got %d", len(mesh.Indexes))
+	}
+}
+
+func TestObjToRawIgnoresEmptyLines(t *testing.T) {
+	objData := `mtllib test.mtl
+# vertices
+v -176 -16 -64
+v -176 -16 144
+v -176 0 144
+v -176 0 -64
+v 48 0 144
+v 48 -16 144
+v 48 -16 -64
+v 48 0 -64
+
+# texture coordinates
+vt 1.9999999 -0.5
+vt -3.9999995 -0.5
+vt -3.9999995 0.5
+vt 1.9999999 0.5
+vt 1 0.5
+vt -6 0.5
+vt -6 -0.5
+vt 1 -0.5
+vt 1 -3.9999995
+vt -6 -3.9999995
+vt -6 1.9999999
+vt 1 1.9999999
+
+# normals
+vn -1 0 0
+vn 0 0 1
+vn 0 -1 -0
+vn -0 1 -0
+vn 0 -0 -1
+vn 1 0 0
+
+o entity0_brush0
+usemtl __TB_empty
+f  1/1/1  2/2/1  3/3/1  4/4/1
+usemtl __TB_empty
+f  5/5/2  3/6/2  2/7/2  6/8/2
+usemtl __TB_empty
+f  6/9/3  2/10/3  1/11/3  7/12/3
+usemtl __TB_empty
+f  8/12/4  4/11/4  3/10/4  5/9/4
+usemtl __TB_empty
+f  7/8/5  1/7/5  4/6/5  8/5/5
+usemtl __TB_empty
+f  8/4/6  5/3/6  6/2/6  7/1/6`
+
+	builders, library, err := ObjToRaw(objData)
+	if err != nil {
+		t.Fatalf("ObjToRaw returned error: %v", err)
+	}
+	if len(builders) != 1 {
+		t.Fatalf("expected 1 builder, got %d", len(builders))
+	}
+	if len(library.points) != 8 {
+		t.Fatalf("expected 8 points, got %d", len(library.points))
+	}
+	if len(library.uvs) != 12 {
+		t.Fatalf("expected 12 uvs, got %d", len(library.uvs))
+	}
+	if len(library.normals) != 6 {
+		t.Fatalf("expected 6 normals, got %d", len(library.normals))
+	}
+	if len(builders[0].vIndexes) != 36 {
+		t.Fatalf("expected 36 indexes, got %d", len(builders[0].vIndexes))
 	}
 }

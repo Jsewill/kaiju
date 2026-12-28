@@ -1,46 +1,17 @@
 /******************************************************************************/
 /* json.go                                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package gltf
 
 import (
 	"encoding/json"
+	"strings"
+
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/rendering/loaders/load_result"
-	"strings"
 )
 
 type Asset struct {
@@ -101,7 +72,7 @@ type AnimationSampler struct {
 
 func (a *AnimationSampler) Interpolation() load_result.AnimationInterpolation {
 	switch a.InterpolationStr {
-	case "LINEAR":
+	case "", "LINEAR":
 		return load_result.AnimInterpolateLinear
 	case "STEP":
 		return load_result.AnimInterpolateStep
@@ -132,6 +103,8 @@ type PBRMetallicRoughness struct {
 type Material struct {
 	Name                 string               `json:"name"`
 	DoubleSided          bool                 `json:"doubleSided"`
+	AlphaMode            string               `json:"alphaMode"`
+	AlphaCutoff          *float32             `json:"alphaCutoff"`
 	NormalTexture        *TextureId           `json:"normalTexture"`
 	OcclusionTexture     *TextureId           `json:"occlusionTexture"`
 	EmissiveTexture      *TextureId           `json:"emissiveTexture"`
@@ -150,9 +123,9 @@ type Target struct {
 
 type Primitive struct {
 	Attributes map[string]uint32 `json:"attributes"`
-	Indices    int32             `json:"indices"`
+	Indices    *int32            `json:"indices"`
 	Material   *int32            `json:"material"`
-	Mode       int32             `json:"mode"`
+	Mode       *int32            `json:"mode"`
 	Targets    []Target          `json:"targets"`
 	Extensions interface{}       `json:"extensions"`
 	Extras     interface{}       `json:"extras"`
@@ -175,15 +148,18 @@ type Texture struct {
 }
 
 type Image struct {
-	Name     string `json:"name"`
-	URI      string `json:"uri"`
-	MimeType string `json:"mimeType"`
+	Name       string `json:"name"`
+	URI        string `json:"uri"`
+	MimeType   string `json:"mimeType"`
+	BufferView *int32 `json:"bufferView"`
 }
 
 type Accessor struct {
 	BufferView    int32         `json:"bufferView"`
+	ByteOffset    int32         `json:"byteOffset"`
 	ComponentType ComponentType `json:"componentType"`
 	Count         int32         `json:"count"`
+	Normalized    bool          `json:"normalized"`
 	Max           matrix.Vec3   `json:"max"`
 	Min           matrix.Vec3   `json:"min"`
 	Type          AccessorType  `json:"type"`
@@ -193,6 +169,7 @@ type BufferView struct {
 	Buffer     int32 `json:"buffer"`
 	ByteLength int32 `json:"byteLength"`
 	ByteOffset int32 `json:"byteOffset"`
+	ByteStride int32 `json:"byteStride"`
 	Target     int32 `json:"target"`
 }
 

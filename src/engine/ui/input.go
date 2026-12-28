@@ -1,54 +1,26 @@
 /******************************************************************************/
 /* input.go                                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package ui
 
 import (
-	"kaijuengine.com/engine/assets"
-	"kaijuengine.com/engine/systems/events"
-	"kaijuengine.com/klib"
-	"kaijuengine.com/matrix"
-	"kaijuengine.com/platform/hid"
-	"kaijuengine.com/platform/profiler/tracing"
-	"kaijuengine.com/rendering"
 	"math"
+	"strconv"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 	"weak"
+
+	"kaijuengine.com/engine/assets"
+	"kaijuengine.com/engine/systems/events"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering"
 )
 
 type InputType = int32
@@ -59,14 +31,14 @@ const (
 	InputTypeNumber
 	InputTypePhone
 	InputTypeDatetime
+	InputTypeEmail
+	InputTypePassword
 )
 
 const (
-	horizontalPadding float32 = 5.0
-	cursorWidth       float32 = 2.0
-	cursorBlinkRate   float32 = 0.75
-	verticalPadding   float32 = 3.0
-	cursorY           float32 = 2
+	cursorWidth            float32 = 2.0
+	cursorBlinkRate        float32 = 0.75
+	holdKeyPressedDuration int64   = 500
 )
 
 type inputData struct {
@@ -75,6 +47,7 @@ type inputData struct {
 	placeholder                       *Label
 	highlight                         *Panel
 	cursor                            *Panel
+	text                              string
 	title                             string
 	description                       string
 	onUpDown                          events.Event
@@ -82,11 +55,18 @@ type inputData struct {
 	dragStartClick, cursorBlink       float32
 	selectStart, selectEnd, dragStart int
 	inputType                         InputType
+	inputMode                         string
+	required                          bool
 	isActive                          bool
+	submitOnBlur                      bool
 	prevFocusInput                    weak.Pointer[Input]
 	nextFocusInput                    weak.Pointer[Input]
+	prevFocusElement                  weak.Pointer[UI]
+	nextFocusElement                  weak.Pointer[UI]
 	labelShift                        float32
 	textOnFocus                       string
+	lastClickTime                     time.Time
+	lastDownTime                      time.Time
 }
 
 func (i *inputData) innerPanelData() *panelData { return &i.panelData }
@@ -100,25 +80,55 @@ func (input *Input) InputData() *inputData {
 	return input.elmData.(*inputData)
 }
 
+// Label returns the input's text label. Callers that place an input over
+// other art must lift the label's draw sort key above it (glyph batches
+// tying with same-key art lose the paint order).
+func (input *Input) Label() *Label { return input.InputData().label }
+
+// Placeholder returns the input's placeholder label (same sort-key rule as
+// Label).
+func (input *Input) Placeholder() *Label { return input.InputData().placeholder }
+
+// Cursor returns the input's cursor panel (same sort-key rule as Label).
+func (input *Input) Cursor() *Panel { return input.InputData().cursor }
+
 func (input *Input) SetNextFocusedInput(next *Input) {
+	input.SetNextFocusedElement(next.Base())
 	next.InputData().prevFocusInput = weak.Make(input)
 	input.InputData().nextFocusInput = weak.Make(next)
 }
 
+func (input *Input) SetNextFocusedElement(next *UI) {
+	data := input.InputData()
+	if next == nil {
+		data.prevFocusElement = weak.Pointer[UI]{}
+		data.nextFocusElement = weak.Pointer[UI]{}
+		return
+	}
+	data.nextFocusElement = weak.Make(next)
+	switch next.Type() {
+	case ElementTypeInput:
+		next.ToInput().InputData().prevFocusElement = weak.Make(input.Base())
+	case ElementTypeTextArea:
+		next.ToTextArea().Data().prevFocusElement = weak.Make(input.Base())
+	}
+}
+
 func (input *Input) Init(placeholderText string) {
-	data := &inputData{}
+	data := &inputData{submitOnBlur: true}
 	input.elmData = data
 	p := input.Base().ToPanel()
 	man := p.man.Value()
 	host := man.Host
-	tex, _ := host.TextureCache().Texture(assets.TextureSquare, rendering.TextureFilterLinear)
+	tex := controlTexture(host, assets.TextureSquare)
 	p.Init(tex, ElementTypeInput)
 	p.DontFitContent()
+	p.SetOverflow(OverflowHidden)
 
 	// Label
 	data.label = man.Add().ToLabel()
 	data.label.Init("")
-	data.label.layout.Stylizer = LeftStylizer{BasicStylizer{weak.Make(p.Base())}}
+	data.label.layout.Stylizer = StretchCenterStylizer{BasicStylizer{weak.Make(p.Base())}}
 	p.AddChild(data.label.Base())
 	data.label.SetBaseline(rendering.FontBaselineCenter)
 	data.label.SetMaxWidth(100000.0)
@@ -128,7 +138,7 @@ func (input *Input) Init(placeholderText string) {
 	// Placeholder
 	data.placeholder = man.Add().ToLabel()
 	data.placeholder.Init(placeholderText)
-	data.placeholder.layout.Stylizer = LeftStylizer{BasicStylizer{weak.Make(p.Base())}}
+	data.placeholder.layout.Stylizer = data.label.layout.Stylizer
 	p.AddChild(data.placeholder.Base())
 	data.placeholder.SetBaseline(rendering.FontBaselineCenter)
 	data.placeholder.SetMaxWidth(100000.0)
@@ -141,6 +151,7 @@ func (input *Input) Init(placeholderText string) {
 	data.cursor.DontFitContent()
 	data.cursor.SetColor(matrix.ColorBlack())
 	data.cursor.layout.SetPositioning(PositioningAbsolute)
+	data.cursor.AllowClickThrough()
 	p.AddChild((*UI)(data.cursor))
 
 	// Create the highlight
@@ -152,19 +163,21 @@ func (input *Input) Init(placeholderText string) {
 	data.highlight.layout.SetPositioning(PositioningAbsolute)
 	data.highlight.AllowClickThrough()
 	p.AddChild((*UI)(data.highlight))
-	data.highlight.entity.Deactivate()
+	input.hideHighlight()
 
 	base := input.Base()
-	base.AddEvent(EventTypeEnter, input.onEnter)
-	base.AddEvent(EventTypeExit, input.onExit)
+	base.AddEvent(EventTypeEnter, base.enterTextCursor)
+	base.AddEvent(EventTypeExit, base.releaseTextCursor)
 	base.AddEvent(EventTypeDown, input.onDown)
 	base.AddEvent(EventTypeClick, input.onClick)
-	base.AddEvent(EventTypeMiss, input.onMiss)
+	base.AddEvent(EventTypeDoubleClick, input.onDoubleClick)
+	base.AddStateMissEvent(input.RemoveFocus)
 	base.AddEvent(EventTypeRebuild, input.onRebuild)
 	input.SetFGColor(matrix.ColorBlack())
 	input.SetBGColor(matrix.ColorWhite())
 	id := host.Window.Keyboard.AddKeyCallback(input.keyPressed)
 	base.AddEvent(EventTypeDestroy, func() {
+		base.hideKeyboard()
 		host.Window.Keyboard.RemoveKeyCallback(id)
 	})
 	input.entity.OnDeactivate.Add(input.deactivated)
@@ -194,30 +207,45 @@ func (input *Input) SetFontStyle(style string) {
 }
 
 func (input *Input) onLayoutUpdating() {
-	data := input.elmData.(*inputData)
-
-	// Label
-	ll := &data.label.layout
-	ll.SetOffset(horizontalPadding+data.labelShift, 0)
-	pLayout := FirstOnEntity(ll.Ui().Entity().Parent).Layout()
-	ps := pLayout.PixelSize()
-	ll.ScaleWidth(ps.Width())
-
-	// Placeholder
-	pl := &data.placeholder.layout
-	pl.SetOffset(horizontalPadding, 0)
-	pl.ScaleWidth(ps.Width())
-
-	if data.highlight.entity.IsActive() {
-		startX := input.charX(data.selectStart)
-		endX := input.charX(data.selectEnd)
-		width := endX - startX
-		data.highlight.layout.Scale(width, input.layout.PixelSize().Height())
-		data.highlight.layout.SetOffset(startX+data.labelShift, 0)
+	data := input.InputData()
+	// Absolute children already start inside the border. Apply the content
+	// padding once for both text states and the editing decorations.
+	pad := input.layout.Padding()
+	data.label.layout.SetOffset(float32(pad.Left()+matrix.Float(data.labelShift)), float32(pad.Top()))
+	data.placeholder.layout.SetOffset(float32(pad.Left()), float32(pad.Top()))
+	input.layoutHighlight()
+	h := min(data.label.FontSize(), float32(max(1, input.layout.ContentSize().Height())))
+	data.cursor.layout.Scale(cursorWidth, h)
+	data.cursor.layout.SetOffsetY(input.centeredContentY(h))
+	if data.isActive {
+		input.updateCursorPosition()
 	}
+}
 
-	// Cursor
-	data.cursor.layout.Scale(cursorWidth, max(0.001, pLayout.PixelSize().Height()-5))
+// contentBounds is the stationary viewport for the scrolling text and editing
+// decorations, in world coordinates before CSS transforms.
+func (input *Input) contentBounds() matrix.Vec4 {
+	pos, size := input.entity.Transform.WorldPosition(), input.layout.PixelSize()
+	inset := input.layout.Border().Add(input.layout.Padding())
+	content := input.layout.ContentSize()
+	left := pos.X() - size.X()/2 + inset.Left()
+	top := pos.Y() + size.Y()/2 - inset.Top()
+	return matrix.Vec4{left, top - max(0, content.Y()), left + max(0, content.X()), top}
+}
+
+func (input *Input) centeredContentY(height float32) float32 {
+	return float32(input.layout.Padding().Top() + (input.layout.ContentSize().Height()-matrix.Float(height))*0.5)
+}
+
+func (input *Input) layoutHighlight() {
+	data := input.InputData()
+	if !data.highlight.entity.IsActive() {
+		return
+	}
+	start, end := input.charX(data.selectStart), input.charX(data.selectEnd)
+	h := min(data.label.FontSize()+4, float32(max(1, input.layout.ContentSize().Height())))
+	data.highlight.layout.Scale(end-start, h)
+	data.highlight.layout.SetOffset(start+data.labelShift, input.centeredContentY(h))
 }
 
 func (input *Input) showCursor() {
@@ -227,8 +255,8 @@ func (input *Input) showCursor() {
 
 func (input *Input) showCursorAtOffset(newPos int) {
 	data := input.InputData()
-	if data.isActive && !data.cursor.entity.IsActive() {
-		data.cursor.entity.SetActive(true)
+	if data.isActive {
+		data.cursor.Base().Show()
 	}
 	data.cursorBlink = cursorBlinkRate
 	if data.cursorOffset != newPos {
@@ -240,24 +268,12 @@ func (input *Input) showCursorAtOffset(newPos int) {
 
 func (input *Input) hideCursor() {
 	data := input.InputData()
-	if data.cursor.entity.IsActive() {
-		data.cursor.entity.SetActive(false)
-	}
+	data.cursor.Base().Hide()
 	data.cursorBlink = cursorBlinkRate
 }
 
-func (input *Input) showHighlight() {
-	data := input.InputData()
-	if !data.highlight.entity.IsActive() {
-		data.highlight.entity.Activate()
-	}
-}
-
 func (input *Input) hideHighlight() {
-	data := input.InputData()
-	if data.highlight.entity.IsActive() {
-		data.highlight.entity.Deactivate()
-	}
+	input.InputData().highlight.Base().Hide()
 }
 
 func (input *Input) updatePlaceholderVisibility() {
@@ -265,7 +281,7 @@ func (input *Input) updatePlaceholderVisibility() {
 	if !input.entity.IsActive() {
 		return
 	}
-	if data.label.Text() == "" {
+	if data.text == "" {
 		data.placeholder.Show()
 	} else {
 		data.placeholder.Hide()
@@ -274,7 +290,7 @@ func (input *Input) updatePlaceholderVisibility() {
 
 func (input *Input) moveCursor(newPos int) {
 	data := input.InputData()
-	data.cursorOffset = klib.Clamp(newPos, 0, utf8.RuneCountInString(data.label.Text()))
+	data.cursorOffset = editableTextClampOffset(data.text, newPos)
 	if data.isActive {
 		input.updateCursorPosition()
 	}
@@ -287,61 +303,42 @@ func (input *Input) change() { (*UI)(input).requestEvent(EventTypeChange) }
 
 func (input *Input) charX(index int) float32 {
 	data := input.InputData()
-	left := horizontalPadding
+	left := input.layout.Padding().Left()
 	strWidth := float32(0)
-	tmp := data.label.LabelData().text[:index]
+	tmp := editableTextSlice(data.label.LabelData().text, 0, index)
 	if len(tmp) == 0 {
 		strWidth = 0
 	} else {
-		host := input.man.Value().Host
+		host := input.Base().Host()
 		strWidth = host.FontCache().MeasureString(data.label.LabelData().fontFace, tmp, data.label.LabelData().fontSize)
 	}
-	return left + strWidth
-}
-
-func (input *Input) setBgColors() {
-	data := input.InputData()
-	ld := data.label.LabelData()
-	if len(ld.runeDrawings) > 0 {
-		sd := ld.runeDrawings[0].ShaderData.(*rendering.TextShaderData)
-		data.label.ColorRange(0, ld.textLength,
-			ld.fgColor, sd.FgColor)
-		//if data.selectStart != data.selectEnd {
-		//	data.label.ColorRange(data.selectStart, data.selectEnd,
-		//		ld.fgColor, data.highlight.shaderData.FgColor)
-		//}
-	}
+	return float32(left + matrix.Float(strWidth))
 }
 
 func (input *Input) setSelect(start, end int) {
 	data := input.InputData()
-	if end < start {
-		start, end = end, start
-	}
-	start = klib.Clamp(start, 0, utf8.RuneCountInString(data.label.Text()))
-	end = klib.Clamp(end, 0, utf8.RuneCountInString(data.label.Text()))
+	start, end = editableTextNormalizeSelection(data.text, start, end)
 	if data.selectStart != start || data.selectEnd != end {
 		data.selectStart = start
 		data.selectEnd = end
-		if start == end && data.highlight.entity.IsActive() {
-			input.hideHighlight()
-		} else if start != end && !data.highlight.entity.IsActive() {
-			input.showHighlight()
-		}
-		if data.highlight.entity.IsActive() {
-			startX := input.charX(data.selectStart)
-			endX := input.charX(data.selectEnd)
-			width := endX - startX
-			data.highlight.layout.Scale(width, input.layout.PixelSize().Height())
-			data.highlight.layout.SetOffset(startX, 0)
-		}
-		input.setBgColors()
+		data.highlight.Base().SetVisibility(start != end)
+		// Selection is painted by the highlight panel. Keep the label's
+		// foreground and background independent of the selected range.
+		input.layoutHighlight()
 	}
 }
 
 func (input *Input) setText(text string, skipEvent bool) {
 	data := input.InputData()
-	data.label.SetText(text)
+	wasValid := input.IsValid()
+	// An unfocused input has no cursor update to bring the new value
+	// back into view after editing a horizontally scrolled string.
+	if !data.isActive && data.labelShift != 0 {
+		data.labelShift = 0
+		data.label.layout.SetOffsetX(float32(input.layout.Padding().Left()))
+	}
+	data.text = input.sanitizeText(text)
+	data.label.SetText(input.displayText(data.text))
 	// Setting the select here fixes a delayed mem stomping bug with colors and text
 	data.selectStart = 0
 	data.selectEnd = 0
@@ -349,7 +346,44 @@ func (input *Input) setText(text string, skipEvent bool) {
 	if !skipEvent {
 		input.change()
 	}
+	if wasValid != input.IsValid() {
+		input.Base().SetDirty(DirtyTypeGenerated)
+	}
 	input.hideHighlight()
+}
+
+func (input *Input) displayText(text string) string {
+	if input.InputData().inputType == InputTypePassword {
+		return strings.Repeat("*", utf8.RuneCountInString(text))
+	}
+	return text
+}
+
+func (input *Input) sanitizeText(text string) string {
+	if input.InputData().inputType == InputTypeDefault {
+		return text
+	}
+	out := strings.Builder{}
+	for _, r := range text {
+		if input.acceptsRune(r) {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+func (input *Input) acceptsRune(r rune) bool {
+	switch input.InputData().inputType {
+	case InputTypeNumber:
+		return unicode.IsDigit(r) || r == '-' || r == '+' || r == '.' || r == 'e' || r == 'E'
+	case InputTypeEmail:
+		return r > 32 && !unicode.IsSpace(r)
+	case InputTypePhone:
+		return unicode.IsDigit(r) || r == '+' || r == '-' || r == '(' || r == ')' ||
+			r == '.' || r == ' ' || r == '\t'
+	default:
+		return true
+	}
 }
 
 func (input *Input) resetSelect() {
@@ -357,40 +391,20 @@ func (input *Input) resetSelect() {
 }
 
 func (input *Input) findNextBreak(start, dir int) int {
-	data := input.InputData()
-	ld := data.label.LabelData()
-	// TODO:  This is a mess, simplify it
-	if start < 0 {
-		return 0
-	} else if start > utf8.RuneCountInString(data.label.Text()) {
-		return utf8.RuneCountInString(data.label.Text())
-	}
-	i := start
-	runes := []rune(ld.text)
-	for dir < 0 && i > 0 && unicode.IsSpace(runes[i]) {
-		i += dir
-	}
-	if dir > 0 && unicode.IsSpace(runes[i-1]) {
-		for i < ld.textLength && unicode.IsSpace(runes[i]) {
-			i += dir
-		}
-	}
-	for i > 0 && i < ld.textLength && !unicode.IsSpace(runes[i]) {
-		i += dir
-	}
-	if i < 0 {
-		i = 0
-	} else if dir < 0 && unicode.IsSpace(runes[i]) {
-		i++
-	}
-	return i
+	return editableTextWordBoundary(input.InputData().text, start, dir)
 }
 
 func (input *Input) arrowMoveCursor(kb *hid.Keyboard, dir int) {
 	data := input.InputData()
 	currentPos := data.cursorOffset
 	newPos := data.cursorOffset + dir
-	if kb.HasCtrl() {
+	if kb.HasMeta() {
+		if dir < 0 {
+			newPos = 0
+		} else {
+			newPos = editableTextRuneCount(data.text)
+		}
+	} else if kb.HasCtrl() || kb.HasAlt() {
 		newPos = input.findNextBreak(newPos, dir)
 	}
 	input.moveCursor(newPos)
@@ -414,23 +428,23 @@ func (input *Input) arrowMoveCursor(kb *hid.Keyboard, dir int) {
 	} else {
 		input.resetSelect()
 	}
+	input.showCursor()
 }
 
 func (input *Input) textRightOf(pos int, outLen *int) string {
-	l := input.InputData().label
-	right := l.Text()[pos:]
-	*outLen = utf8.RuneCountInString(l.Text()) - pos
-	return right
+	text := input.InputData().text
+	count := editableTextRuneCount(text)
+	pos = editableTextClamp(pos, 0, count)
+	*outLen = count - pos
+	return editableTextSlice(text, pos, count)
 }
 
 func (input *Input) InsertText(text string) {
 	data := input.InputData()
+	text = input.sanitizeText(text)
 	if len(text) > 0 {
 		input.deleteSelection(true)
-		ld := data.label.LabelData()
-		lhs := ld.text[:data.cursorOffset]
-		rhs := ld.text[data.cursorOffset:]
-		str := lhs + text + rhs
+		str := editableTextInsert(data.text, data.cursorOffset, text)
 		input.setText(str, false)
 		data.cursorOffset += utf8.RuneCountInString(text)
 		input.showCursor()
@@ -454,41 +468,31 @@ func (input *Input) pasteFromClipboard() {
 func (input *Input) SelectAll() {
 	data := input.InputData()
 	data.label.Base().Clean()
-	input.setSelect(0, utf8.RuneCountInString(data.label.LabelData().text))
+	input.setSelect(0, editableTextRuneCount(data.text))
 }
 
 func (input *Input) pointerPosWithin() int {
 	data := input.InputData()
-	ld := data.label.LabelData()
-	if len(ld.text) == 0 {
+	if len(data.text) == 0 {
 		return 0
-	} else {
-		host := input.man.Value().Host
-		pos := (*UI)(input).cursorPos(&host.Window.Cursor)
-		pos[matrix.Vx] -= data.labelShift
-		wp := input.entity.Transform.WorldPosition()
-		ws := input.entity.Transform.WorldScale()
-		pos.SetX(pos.X() - (wp.X() - ws.X()*0.5) - horizontalPadding)
-		pos.SetY(pos.Y() - (wp.Y() - ws.Y()*0.5))
-		return host.FontCache().PointOffsetWithin(
-			ld.fontFace, ld.text, pos, ld.fontSize, data.label.MaxWidth())
 	}
+	// Undo paint transforms (such as a centered dialog) before measuring
+	// the pointer against the horizontally scrolled text.
+	pos, ok := input.Base().CursorPositionInBox()
+	if !ok {
+		return data.cursorOffset
+	}
+	pos = pos.Multiply(input.layout.PixelSize())
+	inset := input.layout.Border().Add(input.layout.Padding())
+	pos[matrix.Vx] -= inset.Left() + matrix.Float(data.labelShift)
+	pos[matrix.Vy] -= inset.Top()
+	ld := data.label.LabelData()
+	return input.Base().Host().FontCache().PointOffsetWithin(
+		ld.fontFace, ld.text, pos, ld.fontSize, data.label.MaxWidth())
 }
 
-//#ifdef ANDROID
-//static void handle_dialog_result(ValkHost* host, void* state, const char* text, bool //success) {
-//	ValkUIInput* input = state;
-//	ui_input_deselect(input);
-//	if (success) {
-//		ui_input_set_text(input, text);
-//		local_submit(input);
-//	}
-//	input.dialogShowing = false;
-//}
-//#endif
-
 func (input *Input) update(deltaTime float64) {
-	defer tracing.NewRegion("Input.update").End()
+	defer tracing.NewFineRegion("Input.update").End()
 	input.Base().ToPanel().update(deltaTime)
 	data := input.InputData()
 	if data.isActive {
@@ -524,59 +528,90 @@ func (input *Input) update(deltaTime float64) {
 	}
 }
 
-func (input *Input) cursorWindow() (float32, float32) {
-	data := input.InputData()
-	bounds := input.layout.PixelSize()
-	return horizontalPadding - data.labelShift,
-		-data.labelShift + (bounds.X() - horizontalPadding)
-}
-
 func (input *Input) updateCursorPosition() {
 	data := input.InputData()
-	x := input.charX(data.cursorOffset)
-	left, right := input.cursorWindow()
+	x := input.charX(data.cursorOffset) + data.labelShift
+	left := input.layout.Padding().Left()
+	right := left + input.layout.ContentSize().Width() - matrix.Float(cursorWidth)
 	if right > left {
-		if x < left {
-			data.labelShift = min(data.labelShift+left-x, 0)
-			data.label.layout.SetOffset(data.labelShift+horizontalPadding, 0)
-		} else if x > right {
-			data.labelShift += right - x
-			data.label.layout.SetOffset(data.labelShift+horizontalPadding, 0)
+		if visible := matrix.Clamp(x, float32(left), float32(right)); visible != matrix.Float(x) {
+			data.labelShift += float32(visible - matrix.Float(x))
+			data.label.layout.SetOffsetX(float32(left + matrix.Float(data.labelShift)))
+			input.layoutHighlight()
+			x = float32(visible)
 		}
 	}
-	x = x + data.labelShift
-	data.cursor.layout.SetOffset(x, cursorY)
+	data.cursor.layout.SetOffsetX(x)
 }
 
 func (input *Input) onRebuild() {
-	data := input.InputData()
-	ws := input.entity.Transform.WorldScale()
-	data.cursor.layout.Scale(cursorWidth/ws.X(), 1.0-(verticalPadding/ws.Y()))
 	input.updateCursorPosition()
 }
 
-func (input *Input) onEnter() {
-	input.man.Value().Host.Window.CursorIbeam()
-}
-
-func (input *Input) onExit() {
-	input.man.Value().Host.Window.CursorStandard()
-}
-
 func (input *Input) onDown() {
-	input.Focus()
-	input.resetSelect()
+	if input.IsDisabled() {
+		return
+	}
+	// Hit-test the visible text before focus can scroll to the old caret.
 	offset := input.pointerPosWithin()
-	input.showCursorAtOffset(offset)
+	if input.IsFocused() {
+		input.Base().showKeyboard()
+		input.resetSelect()
+		input.showCursorAtOffset(offset)
+	} else {
+		input.moveCursor(offset)
+		input.Focus()
+	}
+	placePressedCaret(input.Cursor())
+}
+
+// Down runs after layout. Place the caret and its clip before this frame's
+// paint, without forcing a second layout of the entire document.
+func placePressedCaret(cursor *Panel) {
+	layoutFloating(&cursor.layout)
+	cursor.Base().GenerateScissor()
+	cursor.Base().paintChanged()
 }
 
 func (input *Input) onClick() {
+	if input.IsDisabled() {
+		return
+	}
+	if input.detectDoubleClick() {
+		input.onDoubleClick()
+		return
+	}
 	input.Focus()
 }
 
-func (input *Input) onMiss() {
-	input.RemoveFocus()
-	input.man.Value().Host.Window.CursorStandard()
+func (input *Input) onDoubleClick() {
+	if input.IsDisabled() {
+		return
+	}
+	input.Focus()
+	input.SelectAll()
+}
+
+func (input *Input) detectDoubleClick() bool {
+	data := input.InputData()
+	now := time.Now()
+
+	clickDuration := now.Sub(data.lastDownTime)
+	if clickDuration > 200*time.Millisecond {
+		data.lastClickTime = time.Time{}
+		return false
+	}
+
+	if !data.lastClickTime.IsZero() {
+		delta := now.Sub(data.lastClickTime)
+		if delta > 0 && delta <= 300*time.Millisecond {
+			data.lastClickTime = time.Time{}
+			return true
+		}
+	}
+
+	data.lastClickTime = now
+	return false
 }
 
 func (input *Input) deactivated() {
@@ -586,7 +621,7 @@ func (input *Input) deactivated() {
 func (input *Input) activated() {
 	data := input.InputData()
 	input.hideCursor()
-	if len(data.label.LabelData().text) == 0 {
+	if len(data.text) == 0 {
 		data.placeholder.Show()
 	} else {
 		data.placeholder.Hide()
@@ -595,20 +630,86 @@ func (input *Input) activated() {
 	input.hideHighlight()
 }
 
-func (input *Input) changeFocusToAnother(target *Input) {
-	if target == nil || !target.entity.IsActive() {
+func focusEditableElement(target *UI) {
+	if target == nil || !target.entity.IsActive() || target.IsDisabled() {
 		return
 	}
+	switch target.Type() {
+	case ElementTypeInput:
+		input := target.ToInput()
+		input.Focus()
+		input.SelectAll()
+	case ElementTypeTextArea:
+		textarea := target.ToTextArea()
+		textarea.Focus()
+		textarea.SelectAll()
+	}
+}
+
+// moveFocusNextFrame runs move on the next frame, so the key press that asked
+// for it can't reach the newly focused element too. The element can be
+// destroyed before then, and its pooled slot reused, in which case there is no
+// focus left to move.
+func (ui *UI) moveFocusNextFrame(move func()) {
+	data := ui.elmData
+	ui.Host().RunAfterFrames(1, func() {
+		if ui.elmData == data {
+			move()
+		}
+	})
+}
+
+func nextEnabledFocusable(start, target *UI, forward bool) *UI {
+	for target != nil && target != start && target.IsValid() {
+		if target.entity.IsActive() && !target.IsDisabled() {
+			return target
+		}
+		switch target.Type() {
+		case ElementTypeInput:
+			data := target.ToInput().InputData()
+			if forward {
+				target = data.nextFocusElement.Value()
+			} else {
+				target = data.prevFocusElement.Value()
+			}
+		case ElementTypeTextArea:
+			data := target.ToTextArea().Data()
+			if forward {
+				target = data.nextFocusElement.Value()
+			} else {
+				target = data.prevFocusElement.Value()
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (input *Input) changeFocusToAnotherElement(target *UI) {
 	data := input.InputData()
 	if !data.isActive {
 		return
 	}
+	if target == nil || !target.entity.IsActive() || target.IsDisabled() {
+		return
+	}
 	input.RemoveFocus()
-	target.Focus()
-	target.SelectAll()
+	focusEditableElement(target)
+}
+
+func (input *Input) changeFocusToAnother(target *Input) {
+	if target == nil {
+		return
+	}
+	input.changeFocusToAnotherElement(target.Base())
 }
 
 func (input *Input) focusNext() {
+	if n := input.InputData().nextFocusElement.Value(); n != nil {
+		input.changeFocusToAnotherElement(nextEnabledFocusable(input.Base(), n, true))
+		return
+	}
 	n := input.InputData().nextFocusInput.Value()
 	if n != nil {
 		input.changeFocusToAnother(n)
@@ -616,6 +717,10 @@ func (input *Input) focusNext() {
 }
 
 func (input *Input) focusPrevious() {
+	if p := input.InputData().prevFocusElement.Value(); p != nil {
+		input.changeFocusToAnotherElement(nextEnabledFocusable(input.Base(), p, false))
+		return
+	}
 	p := input.InputData().prevFocusInput.Value()
 	if p != nil {
 		input.changeFocusToAnother(p)
@@ -623,7 +728,7 @@ func (input *Input) focusPrevious() {
 }
 
 func (input *Input) Text() string {
-	return input.InputData().label.LabelData().text
+	return input.InputData().text
 }
 
 func (input *Input) SetText(text string) {
@@ -656,14 +761,85 @@ func (input *Input) SetDescription(text string) {
 }
 
 func (input *Input) SetType(inputType InputType) {
-	input.InputData().inputType = inputType
+	data := input.InputData()
+	if data.inputType != inputType {
+		wasValid := input.IsValid()
+		data.inputType = inputType
+		data.text = input.sanitizeText(data.text)
+		data.label.SetText(input.displayText(data.text))
+		input.updatePlaceholderVisibility()
+		input.moveCursor(data.cursorOffset)
+		if wasValid != input.IsValid() {
+			input.Base().SetDirty(DirtyTypeGenerated)
+		}
+	}
+}
+
+func (input *Input) IsRequired() bool {
+	return input.InputData().required
+}
+
+func (input *Input) SetRequired(required bool) {
+	data := input.InputData()
+	if data.required != required {
+		data.required = required
+		input.Base().SetDirty(DirtyTypeGenerated)
+	}
+}
+
+func (input *Input) IsValid() bool {
+	text := input.Text()
+	if input.IsRequired() && text == "" {
+		return false
+	}
+	if text == "" {
+		return true
+	}
+	switch input.InputData().inputType {
+	case InputTypeEmail:
+		return inputTextIsEmail(text)
+	case InputTypeNumber:
+		return inputTextIsNumber(text)
+	case InputTypePhone:
+		return inputTextIsPhone(text)
+	default:
+		return true
+	}
+}
+
+func inputTextIsEmail(text string) bool {
+	if strings.ContainsAny(text, " \t\r\n") {
+		return false
+	}
+	at := strings.IndexRune(text, '@')
+	return at > 0 && at == strings.LastIndex(text, "@") && at < len(text)-1
+}
+
+func inputTextIsNumber(text string) bool {
+	if strings.TrimSpace(text) != text {
+		return false
+	}
+	v, err := strconv.ParseFloat(text, 64)
+	return err == nil && !math.IsInf(v, 0) && !math.IsNaN(v)
+}
+
+func inputTextIsPhone(text string) bool {
+	hasDigit := false
+	for _, r := range text {
+		if unicode.IsDigit(r) {
+			hasDigit = true
+		} else if !(r == '+' || r == '-' || r == '(' || r == ')' || r == '.' || unicode.IsSpace(r)) {
+			return false
+		}
+	}
+	return hasDigit
 }
 
 func (input *Input) SetFGColor(newColor matrix.Color) {
 	data := input.InputData()
 	data.label.SetColor(newColor)
 	data.cursor.SetColor(newColor)
-	phColor := matrix.ColorMix(newColor, newColor.Inverted(), 0.5)
+	phColor := matrix.ColorMix(newColor, newColor.Inverted(), 0.4)
 	data.placeholder.SetColor(phColor)
 }
 
@@ -672,7 +848,6 @@ func (input *Input) SetBGColor(newColor matrix.Color) {
 	(*Panel)(input).SetColor(newColor)
 	data.label.SetBGColor(newColor)
 	data.placeholder.SetBGColor(newColor)
-	input.setBgColors()
 	useBlending := newColor.A() <= (1.0 - math.SmallestNonzeroFloat32)
 	(*Panel)(input).SetUseBlending(useBlending)
 }
@@ -691,7 +866,18 @@ func (input *Input) IsFocused() bool {
 	return input.InputData().isActive
 }
 
+func (input *Input) IsDisabled() bool {
+	return input.Base().IsDisabled()
+}
+
+func (input *Input) SetDisabled(disabled bool) {
+	input.Base().SetDisabled(disabled)
+}
+
 func (input *Input) Focus() {
+	if input.IsDisabled() {
+		return
+	}
 	data := input.InputData()
 	if !data.isActive {
 		data.isActive = true
@@ -703,23 +889,54 @@ func (input *Input) Focus() {
 			man.Group.setFocus((*UI)(input))
 		}
 		input.focus()
+		input.Base().showKeyboard()
 	}
+}
+
+func (input *Input) removeFocusWithoutEvents() {
+	input.Base().hideKeyboard()
+	data := input.InputData()
+	if !data.isActive {
+		input.resetSelect()
+		input.hideCursor()
+		input.hideHighlight()
+		return
+	}
+	data.isActive = false
+	input.resetSelect()
+	input.hideCursor()
+	input.hideHighlight()
+	data.textOnFocus = input.Text()
+	man := input.man.Value()
+	if man != nil {
+		if man.Group.focus == input.Base() {
+			man.Group.focus = nil
+		}
+	}
+}
+
+// SetSubmitOnBlur controls whether leaving an edited field submits its value.
+// It defaults to true. Enter always submits the field.
+func (input *Input) SetSubmitOnBlur(enabled bool) {
+	input.InputData().submitOnBlur = enabled
 }
 
 func (input *Input) RemoveFocus() {
 	data := input.InputData()
 	if data.isActive {
+		input.Base().hideKeyboard()
 		data.isActive = false
 		input.resetSelect()
 		input.hideCursor()
 		txt := input.Text()
 		if data.textOnFocus != txt {
 			data.textOnFocus = txt
-			input.submit()
+			if data.submitOnBlur {
+				input.submit()
+			}
 		}
 		man := input.man.Value()
 		if man != nil {
-			man.Host.Window.CursorStandard()
 			man.Group.setFocus(nil)
 		}
 		input.blur()
@@ -732,26 +949,58 @@ func (input *Input) SetFontSize(fontSize float32) {
 	data.placeholder.SetFontSize(fontSize)
 }
 
+func (input *Input) FontSize() float32 {
+	return input.InputData().label.FontSize()
+}
+
+func (input *Input) FontFace() rendering.FontFace {
+	return input.InputData().label.FontFace()
+}
+
+func (input *Input) SetLineHeight(lineHeight float32) {
+	data := input.InputData()
+	data.label.SetLineHeight(lineHeight)
+	data.placeholder.SetLineHeight(lineHeight)
+}
+
+func (input *Input) SetWrap(wrap bool) {
+	data := input.InputData()
+	data.label.SetWrap(wrap)
+	data.placeholder.SetWrap(wrap)
+}
+
 func (input *Input) SetCursorOffset(offset int) {
-	offset = klib.Clamp(offset, 0,
-		utf8.RuneCountInString(input.InputData().label.LabelData().text))
+	offset = editableTextClampOffset(input.InputData().text, offset)
 	input.moveCursor(offset)
 }
 
 func (input *Input) keyPressed(keyId int, keyState hid.KeyState) {
-	host := input.man.Value().Host
+	if input.IsDisabled() {
+		return
+	}
+	// doKeyCallbacks invokes this for EVERY registered input on every keypress,
+	// regardless of focus. A destroyed/recycled input (pooled UI) can still have
+	// a live callback for a frame; its manager weak-ref is then dead. Guard it so
+	// a stray keypress no-ops instead of nil-derefing host below.
+	man := input.man.Value()
+	if man == nil || input.entity.IsDestroyed() {
+		return
+	}
+	host := man.Host
 	data := input.InputData()
 	if input.entity.IsActive() && data.isActive {
-		if keyState == hid.KeyStateDown {
+		if keyState == hid.KeyStateDown || keyState == hid.KeyStatePressedAndReleased {
 			if keyId == hid.KeyboardKeyEscape {
-				input.SetTextWithoutEvent(data.textOnFocus)
+				// Live bindings have already seen the edits. Notify them
+				// when Escape restores the original value as well.
+				input.SetText(data.textOnFocus)
 				input.RemoveFocus()
 				return
 			}
 			kb := &host.Window.Keyboard
-			c := kb.KeyToRune(keyId)
+			c := host.Localization.KeyToRune(kb, keyId)
 			if c != 0 {
-				if !kb.HasCtrl() {
+				if !kb.HasCtrlOrMeta() {
 					if kb.IsToggleKeyOn(hid.KeyboardKeyCapsLock) {
 						input.InsertText(string(unicode.ToUpper(c)))
 					} else {
@@ -773,7 +1022,7 @@ func (input *Input) keyPressed(keyId int, keyState hid.KeyState) {
 				// event request start state, however, if that's not bound, it
 				// wont and will cause type-through (hotkey triggers) in other
 				// parts of the code that rely on Group.HasRequests
-				if input.events[EventTypeKeyDown].IsEmpty() {
+				if !input.Base().hasEvent(EventTypeKeyDown) {
 					input.man.Value().Group.triggerRequestStartState()
 				}
 			} else {
@@ -797,9 +1046,9 @@ func (input *Input) keyPressed(keyId int, keyState hid.KeyState) {
 				case hid.KeyboardKeyTab:
 					// Delay a frame so we don't hit a loop of going to next
 					if host.Window.Keyboard.HasShift() {
-						host.RunAfterFrames(1, input.focusPrevious)
+						input.Base().moveFocusNextFrame(input.focusPrevious)
 					} else {
-						host.RunAfterFrames(1, input.focusNext)
+						input.Base().moveFocusNextFrame(input.focusNext)
 					}
 				}
 			}
@@ -812,37 +1061,33 @@ func (input *Input) keyPressed(keyId int, keyState hid.KeyState) {
 			case hid.KeyboardKeyBackspace:
 				prev := kb.GetKeyLastClicked(keyId)
 				dt := time.Since(prev)
-				if dt.Milliseconds() > 500 {
+				if dt.Milliseconds() > holdKeyPressedDuration {
 					input.backspace(kb)
+				}
+			case hid.KeyboardKeyLeft:
+				prev := kb.GetKeyLastClicked(keyId)
+				dt := time.Since(prev)
+				if dt.Milliseconds() > holdKeyPressedDuration {
+					input.arrowMoveCursor(kb, -1)
+				}
+			case hid.KeyboardKeyRight:
+				prev := kb.GetKeyLastClicked(keyId)
+				dt := time.Since(prev)
+				if dt.Milliseconds() > holdKeyPressedDuration {
+					input.arrowMoveCursor(kb, 1)
 				}
 			}
 		}
 	}
 }
 
-func labelFit(layout *Layout) {
-	base := FirstOnEntity(layout.ui.Entity())
-	input := (*Input)(base)
-	layout.SetOffset(horizontalPadding+input.InputData().labelShift, 0)
-	ps := input.layout.PixelSize()
-	layout.ScaleWidth(ps.Width())
-}
-
-func cursorFit(layout *Layout) {
-	inputUI := FirstOnEntity(layout.ui.Entity().Parent)
-	layout.Scale(cursorWidth, inputUI.Layout().PixelSize().Height()-5)
-}
-
 func (input *Input) deleteSelection(skipEvent bool) {
 	data := input.InputData()
 	if data.selectStart != data.selectEnd {
-		sStart := data.selectStart
-		ld := data.label.LabelData()
-		lhs := ld.text[:data.selectStart]
-		rhs := ld.text[data.selectEnd:]
-		str := lhs + rhs
-		input.moveCursor(sStart)
+		str, cursorOffset, _ := editableTextDeleteRange(data.text,
+			data.selectStart, data.selectEnd)
 		input.setText(str, skipEvent)
+		input.moveCursor(cursorOffset)
 		input.resetSelect()
 		input.hideHighlight()
 	}
@@ -850,37 +1095,34 @@ func (input *Input) deleteSelection(skipEvent bool) {
 
 func (input *Input) backspace(kb *hid.Keyboard) {
 	data := input.InputData()
-	ld := data.label.LabelData()
 	if data.highlight.entity.IsActive() {
 		input.deleteSelection(false)
-	} else if kb.HasCtrl() {
+	} else if kb.HasMeta() {
+		input.setSelect(0, data.cursorOffset)
+		input.deleteSelection(false)
+	} else if kb.HasCtrl() || kb.HasAlt() {
 		from := input.findNextBreak(data.cursorOffset-1, -1)
 		input.setSelect(from, data.cursorOffset)
 		input.deleteSelection(false)
-	} else if len(ld.text) > 0 && data.cursorOffset > 0 {
-		lhs := ld.text[:data.cursorOffset-1]
-		rhs := ld.text[data.cursorOffset:]
-		str := lhs + rhs
-		input.moveCursor(data.cursorOffset - 1)
+	} else if len(data.text) > 0 && data.cursorOffset > 0 {
+		str, cursorOffset, _ := editableTextDeleteBefore(data.text, data.cursorOffset)
 		input.setText(str, false)
+		input.moveCursor(cursorOffset)
 	}
 }
 
 func (input *Input) delete(kb *hid.Keyboard) {
 	data := input.InputData()
-	ld := data.label.LabelData()
 	if data.highlight.entity.IsActive() {
 		input.deleteSelection(false)
 	} else if kb.HasCtrl() {
 		to := input.findNextBreak(data.cursorOffset+1, 1)
 		input.setSelect(data.cursorOffset, to)
 		input.deleteSelection(false)
-	} else if data.cursorOffset < ld.textLength {
-		lhs := ld.text[:data.cursorOffset]
-		rhs := ld.text[data.cursorOffset+1:]
-		str := lhs + rhs
-		input.moveCursor(data.cursorOffset)
+	} else if data.cursorOffset < editableTextRuneCount(data.text) {
+		str, cursorOffset, _ := editableTextDeleteAfter(data.text, data.cursorOffset)
 		input.setText(str, false)
+		input.moveCursor(cursorOffset)
 	}
 }
 
@@ -892,9 +1134,8 @@ func (input *Input) forceLabelAndPlaceholderRerender() {
 
 func (input *Input) internalCopyToClipboard() {
 	data := input.InputData()
-	l := data.label
 	if data.selectEnd != data.selectStart {
-		str := l.LabelData().text[data.selectStart:data.selectEnd]
+		str := editableTextSlice(data.text, data.selectStart, data.selectEnd)
 		input.Base().Host().Window.CopyToClipboard(str)
 	}
 }
@@ -905,6 +1146,6 @@ func (input *Input) internalCutToClipboard() {
 }
 
 func (input *Input) internalPasteFromClipboard() {
-	text := input.man.Value().Host.Window.ClipboardContents()
+	text := input.Base().Host().Window.ClipboardContents()
 	input.InsertText(text)
 }

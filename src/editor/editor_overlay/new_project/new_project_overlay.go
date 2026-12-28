@@ -1,81 +1,67 @@
 /******************************************************************************/
 /* new_project_overlay.go                                                     */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package new_project
 
 import (
+	"log/slog"
+	"path/filepath"
+
 	"kaijuengine.com/editor/editor_overlay/file_browser"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
-	"path/filepath"
 )
 
 type NewProject struct {
-	doc             *document.Document
-	uiMan           ui.Manager
-	nameInput       *document.Element
-	folder          *document.Element
-	templatePathElm *document.Element
-	config          Config
-	templatePath    string
+	doc               *document.Document
+	uiMan             ui.Manager
+	panel             *document.Element
+	nameInput         *document.Element
+	folder            *document.Element
+	templatePathElm   *document.Element
+	chooseTemplateBtn *document.Element
+	clearTemplateBtn  *document.Element
+	errorBox          *document.Element
+	loadingOverlay    *document.Element
+	config            Config
+	templatePath      string
 }
 
 type Config struct {
+	OnUpdates func(resume func())
 	// OnCreate will be called when the "Create" button is clicked, it will
 	// return the name that the developer typed in and the path they selected.
-	OnCreate func(name, path, templatePath string)
+	OnCreate func(name, path, templatePath string, close func())
 
-	// OnOpen will be called when the "Browse" button is clicked, it will return
-	// the path that was selected.
-	OnOpen func(string)
+	// OnOpen receives the folder selected via Continue, a recent row, or Open folder.
+	OnOpen func(path string, close func())
 
 	// Error will be used to print out an error to the developer in the window.
 	Error string
 
-	// RecentProjects is a list of paths to recent projects.
+	// RecentProjects contains project folders, most recently opened first.
 	RecentProjects []string
+	OnRemoveRecent func(path string) ([]string, error)
+
+	// ShowFirstTimePopups is the initial state of the first-time popup
+	// checkbox on the project select screen.
+	ShowFirstTimePopups bool
+
+	// OnShowFirstTimePopupsChanged is called when the developer toggles the
+	// first-time popup checkbox.
+	OnShowFirstTimePopupsChanged func(enabled bool)
 }
 
 type OverlayData struct {
-	Error          string
-	RecentProjects []struct {
+	Error               string
+	ShowFirstTimePopups bool
+	RecentProjects      []struct {
 		Path  string
 		Label string
 	}
@@ -86,7 +72,7 @@ func Show(host *engine.Host, config Config) (*NewProject, error) {
 	np := &NewProject{config: config}
 	np.uiMan.Init(host)
 	var err error
-	data := OverlayData{Error: config.Error}
+	data := OverlayData{Error: config.Error, ShowFirstTimePopups: config.ShowFirstTimePopups}
 	for i := range config.RecentProjects {
 		data.RecentProjects = append(data.RecentProjects, struct {
 			Path  string
@@ -99,24 +85,73 @@ func Show(host *engine.Host, config Config) (*NewProject, error) {
 	np.doc, err = markup.DocumentFromHTMLAsset(&np.uiMan,
 		"editor/ui/overlay/new_project_overlay.go.html",
 		data, map[string]func(*document.Element){
-			"openProject":       np.openProject,
-			"selectTemplate":    np.selectTemplate,
-			"browse":            np.browse,
-			"createProject":     np.createProject,
-			"openRecentProject": np.openRecentProject,
+			"editorUpdates": func(*document.Element) {
+				if np.config.OnUpdates != nil {
+					np.Pause()
+					np.config.OnUpdates(np.Resume)
+				}
+			},
+			"showCreate":            np.showCreate,
+			"showProjects":          np.showProjects,
+			"openProject":           np.openProject,
+			"selectTemplate":        np.selectTemplate,
+			"clearTemplate":         np.clearTemplate,
+			"browse":                np.browse,
+			"createProject":         np.createProject,
+			"openRecentProject":     np.openRecentProject,
+			"removeRecent":          np.removeRecent,
+			"backgroundClick":       np.backgroundClick,
+			"toggleFirstTimePopups": np.toggleFirstTimePopups,
 		})
 	if err != nil {
 		return np, err
 	}
+	np.panel, _ = np.doc.GetElementById("panel")
 	np.nameInput, _ = np.doc.GetElementById("nameInput")
 	np.folder, _ = np.doc.GetElementById("folder")
 	np.templatePathElm, _ = np.doc.GetElementById("templatePath")
+	np.chooseTemplateBtn, _ = np.doc.GetElementById("chooseTemplateBtn")
+	np.clearTemplateBtn, _ = np.doc.GetElementById("clearTemplateBtn")
+	np.errorBox, _ = np.doc.GetElementById("errorBox")
+	np.loadingOverlay, _ = np.doc.GetElementById("loadingOverlay")
+
+	if np.nameInput != nil && np.nameInput.UI != nil {
+		np.nameInput.UI.AddEvent(ui.EventTypeFocus, func() {
+			np.doc.SetElementClasses(np.nameInput, "fullWidth")
+			np.hideError()
+		})
+	}
+
+	if np.folder != nil && np.folder.UI != nil {
+		np.folder.UI.AddEvent(ui.EventTypeFocus, func() {
+			np.doc.SetElementClasses(np.folder, "folderInput")
+			np.hideError()
+		})
+	}
+
 	return np, err
 }
+
+func (np *NewProject) Pause()  { np.uiMan.DisableUpdate() }
+func (np *NewProject) Resume() { np.uiMan.EnableUpdate() }
 
 func (np *NewProject) Close() {
 	defer tracing.NewRegion("NewProject.Close").End()
 	np.doc.Destroy()
+}
+
+func (np *NewProject) showCreate(*document.Element) {
+	np.doc.SetElementClassesWithoutApply(np.errorBox, "error", "hidden")
+	np.doc.SetElementClasses(np.panel, "modalPanel", "creating")
+	// Apply display changes before moving focus so the button's remaining
+	// click handlers can't reclaim it from the newly visible field.
+	np.doc.Clean()
+	np.doc.FocusElement(np.nameInput)
+}
+
+func (np *NewProject) showProjects(e *document.Element) {
+	np.backgroundClick(e)
+	np.doc.SetElementClasses(np.panel, "modalPanel", "selecting")
 }
 
 func (np *NewProject) openProject(e *document.Element) {
@@ -125,7 +160,7 @@ func (np *NewProject) openProject(e *document.Element) {
 }
 
 func (np *NewProject) selectTemplate(e *document.Element) {
-	defer tracing.NewRegion("NewProject.openProject").End()
+	defer tracing.NewRegion("NewProject.selectTemplate").End()
 	np.uiMan.DisableUpdate()
 	file_browser.Show(np.uiMan.Host, file_browser.Config{
 		OnlyFiles: true,
@@ -133,9 +168,19 @@ func (np *NewProject) selectTemplate(e *document.Element) {
 		OnConfirm: func(paths []string) {
 			np.uiMan.EnableUpdate()
 			np.templatePath = paths[0]
-			np.templatePathElm.InnerLabel().SetText(np.templatePath)
+			np.templatePathElm.InnerLabel().SetText(filepath.Base(np.templatePath))
+			np.doc.SetElementClassesWithoutApply(np.chooseTemplateBtn, "pick", "hidden")
+			np.doc.SetElementClasses(np.clearTemplateBtn, "pick")
 		}, OnCancel: np.uiMan.EnableUpdate,
 	})
+}
+
+func (np *NewProject) clearTemplate(e *document.Element) {
+	defer tracing.NewRegion("NewProject.clearTemplate").End()
+	np.templatePath = ""
+	np.templatePathElm.InnerLabel().SetText("No template")
+	np.doc.SetElementClassesWithoutApply(np.chooseTemplateBtn, "pick")
+	np.doc.SetElementClasses(np.clearTemplateBtn, "pick", "hidden")
 }
 
 func (np *NewProject) browse(e *document.Element) {
@@ -161,22 +206,100 @@ func (np *NewProject) showFolderPick(isOpen bool) {
 
 func (np *NewProject) createProject(e *document.Element) {
 	defer tracing.NewRegion("NewProject.createProject").End()
+
+	np.doc.SetElementClasses(np.nameInput, "fullWidth")
+	np.doc.SetElementClasses(np.folder, "folderInput")
+
 	name := np.nameInput.UI.ToInput().Text()
-	path := np.folder.UI.ToInput().Text()
+	folder := np.folder.UI.ToInput().Text()
+
+	if name == "" && folder == "" {
+		np.doc.SetElementClasses(np.nameInput, "fullWidth", "invalid")
+		np.doc.SetElementClasses(np.folder, "folderInput", "invalid")
+		np.showError("Project name and folder cannot be empty.")
+		return
+	}
 	if name == "" {
-		slog.Error("project name was not set")
+		np.doc.SetElementClasses(np.nameInput, "fullWidth", "invalid")
+		np.showError("Project name was not set.")
 		return
 	}
-	if path == "" {
-		slog.Error("project path was not set")
+	if folder == "" {
+		np.doc.SetElementClasses(np.folder, "folderInput", "invalid")
+		np.showError("Project folder was not set.")
 		return
 	}
-	np.Close()
+	if np.loadingOverlay != nil {
+		np.doc.SetElementClasses(np.loadingOverlay, "loadingOverlay")
+	}
 	if np.config.OnCreate == nil {
 		slog.Error("nothing bound to OnCreate, doing nothing")
+		np.Close()
 		return
 	}
-	np.config.OnCreate(name, path, np.templatePath)
+	np.config.OnCreate(name, folder, np.templatePath, np.Close)
+}
+
+func (np *NewProject) showError(msg string) {
+	if np.errorBox != nil {
+		np.doc.SetElementClasses(np.errorBox, "error")
+		np.errorBox.UI.Show()
+		if lbl := np.errorBox.InnerLabel(); lbl != nil {
+			lbl.SetText(msg)
+		}
+	}
+}
+
+func (np *NewProject) hideError() {
+	if np.errorBox != nil {
+		np.doc.SetElementClasses(np.errorBox, "error", "hidden")
+	}
+}
+
+func (np *NewProject) backgroundClick(e *document.Element) {
+	if np.nameInput != nil && np.nameInput.UI != nil {
+		np.nameInput.UI.ToInput().RemoveFocus()
+		np.doc.SetElementClasses(np.nameInput, "fullWidth")
+	}
+	if np.folder != nil && np.folder.UI != nil {
+		np.folder.UI.ToInput().RemoveFocus()
+		np.doc.SetElementClasses(np.folder, "folderInput")
+	}
+	np.hideError()
+}
+
+func (np *NewProject) toggleFirstTimePopups(e *document.Element) {
+	defer tracing.NewRegion("NewProject.toggleFirstTimePopups").End()
+	np.config.ShowFirstTimePopups = e.UI.ToCheckbox().IsChecked()
+	if np.config.OnShowFirstTimePopupsChanged != nil {
+		np.config.OnShowFirstTimePopupsChanged(np.config.ShowFirstTimePopups)
+	}
+}
+
+func (np *NewProject) removeRecent(e *document.Element) {
+	if np.config.OnRemoveRecent == nil {
+		return
+	}
+	path := e.Attribute("data-path")
+	host := np.uiMan.Host
+	np.Pause()
+	host.RunNextFrame(func() {
+		paths, err := np.config.OnRemoveRecent(path)
+		if err != nil {
+			np.Resume()
+			np.showError(err.Error())
+			return
+		}
+		cfg := np.config
+		cfg.RecentProjects, cfg.Error = paths, ""
+		if _, err := Show(host, cfg); err != nil {
+			np.Resume()
+			np.showError(err.Error())
+			return
+		}
+		np.Close()
+		np.uiMan.Shutdown()
+	})
 }
 
 func (np *NewProject) openRecentProject(e *document.Element) {
@@ -187,10 +310,13 @@ func (np *NewProject) openRecentProject(e *document.Element) {
 }
 
 func (np *NewProject) openProjectFolder(path string) {
-	np.Close()
+	if np.loadingOverlay != nil {
+		np.doc.SetElementClasses(np.loadingOverlay, "loadingOverlay")
+	}
 	if np.config.OnOpen == nil {
 		slog.Error("nothing bound to OnOpen, doing nothing")
+		np.Close()
 		return
 	}
-	np.config.OnOpen(path)
+	np.config.OnOpen(path, np.Close)
 }

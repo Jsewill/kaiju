@@ -1,0 +1,30 @@
+#hierarchyArea {
+	width: var(--stage-tree);
+	border-right: 1px solid var(--line); display: flex; flex-direction: column;
+}
+#entityList { width: 100%; flex: 1; min-height: 0; padding: 0 0 4px; overflow-y: auto; }
+.hierarchyEntry, .entryHeader { width: 100%; }
+.entryHeader {
+	display: flex; align-items: center; position: relative;
+	height: var(--row); overflow: hidden;
+}
+.entryHeader:hover { background-color: var(--hover); color: white; }
+.hierarchyEntrySelected > .entryHeader, .hierarchyEntryDragHover > .entryHeader { background-color: var(--selected); box-shadow: inset 2px 0 0 var(--hot); color: white; }
+.hierarchyEntryDragBefore > .entryHeader { box-shadow: inset 0 2px 0 var(--hot); }
+.hierarchyEntryDragAfter > .entryHeader { box-shadow: inset 0 -2px 0 var(--hot); }
+.entryHeader .icon { display: flex; align-items: center; justify-content: center; height: 100%; font-size: 15px; color: var(--subtle); }
+.entryActionIcon { position: absolute; top: 0; width: 21px; cursor: pointer; }
+.entryHeader .entryActionIcon { color: transparent; }
+.entryHeader:hover .entryActionIcon, .entryHeader .entryActionIcon.set { color: var(--subtle); }
+.hierarchyEntrySelected > .entryHeader .icon { color: var(--hot); }
+.entryHeader .entryActionIcon:hover, .entryHeader .hierarchyToggle:hover { color: white; }
+.lock { right: 4px; }
+.eye { right: 25px; }
+.hierarchyToggle { position: absolute; left: 2px; top: 0; width: 18px; cursor: pointer; }
+.kind { position: absolute; left: 21px; top: 0; width: 16px; pointer-events: none; }
+.entryName {
+	position: absolute; left: 44px; top: 0; width: calc(100% - 90px);
+	display: flex; align-items: center; height: 100%; pointer-events: none;
+}
+.entryName span { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hierarchyDragPreview { position: absolute; width: 32px; height: 32px; z-index: 10; pointer-events: none; }

@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* quaternion.go                                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package matrix
@@ -76,10 +46,12 @@ func QuaternionFromVec4(v Vec4) Quaternion {
 }
 
 func QuaternionApprox(a, b Quaternion) bool {
-	return Abs(a.W()-b.W()) < math.SmallestNonzeroFloat32 &&
-		Abs(a.X()-b.X()) < math.SmallestNonzeroFloat32 &&
-		Abs(a.Y()-b.Y()) < math.SmallestNonzeroFloat32 &&
-		Abs(a.Z()-b.Z()) < math.SmallestNonzeroFloat32
+	// Allow rounding from the four terms in a unit quaternion product.
+	const tolerance = 4 * FloatEpsilon
+	return Abs(a.W()-b.W()) <= tolerance &&
+		Abs(a.X()-b.X()) <= tolerance &&
+		Abs(a.Y()-b.Y()) <= tolerance &&
+		Abs(a.Z()-b.Z()) <= tolerance
 }
 
 func QuaternionFromMat4(m Mat4) Quaternion {
@@ -95,16 +67,16 @@ func QuaternionFromMat4(m Mat4) Quaternion {
 	t := m00 + m11 + m22
 	if t > 0 {
 		s := 0.5 / Sqrt(t+Float(1.0))
-		return Quaternion{Float(0.25) / s, (m12 - m21) * s, (m20 - m02) * s, (m01 - m10) * s}
+		return Quaternion{Float(0.25) / s, (m21 - m12) * s, (m02 - m20) * s, (m10 - m01) * s}
 	} else if m00 > m11 && m00 > m22 {
 		s := 2.0 * Sqrt(1.0+m00-m11-m22)
-		return Quaternion{(m12 - m21) / s, Float(0.25) * s, (m10 + m01) / s, (m20 + m02) / s}
+		return Quaternion{(m21 - m12) / s, Float(0.25) * s, (m10 + m01) / s, (m20 + m02) / s}
 	} else if m11 > m22 {
 		s := 2.0 * Sqrt(1.0+m11-m00-m22)
-		return Quaternion{(m20 - m02) / s, (m10 + m01) / s, Float(0.25) * s, (m21 + m12) / s}
+		return Quaternion{(m02 - m20) / s, (m10 + m01) / s, Float(0.25) * s, (m21 + m12) / s}
 	} else {
 		s := 2.0 * Sqrt(1.0+m22-m00-m11)
-		return Quaternion{(m01 - m10) / s, (m20 + m02) / s, (m21 + m12) / s, Float(0.25) * s}
+		return Quaternion{(m10 - m01) / s, (m20 + m02) / s, (m21 + m12) / s, Float(0.25) * s}
 	}
 }
 
@@ -200,6 +172,10 @@ func (q *Quaternion) Normalize() {
 }
 
 func QuaternionLerp(from, to Quaternion, factor Float) Quaternion {
+	// q and -q represent the same rotation. Interpolate on the same hemisphere.
+	if quaternionDot(from, to) < 0 {
+		to = to.scale(-1)
+	}
 	var r Quaternion
 	t := 1.0 - factor
 	r[Qx] = t*from.X() + factor*to.X()
@@ -211,7 +187,7 @@ func QuaternionLerp(from, to Quaternion, factor Float) Quaternion {
 }
 
 func QuaternionSlerp(from, to Quaternion, factor Float) Quaternion {
-	if factor <= math.SmallestNonzeroFloat32 {
+	if factor <= FloatSmallestNonzero {
 		return from
 	} else if factor >= 1.0 {
 		return to
@@ -239,7 +215,7 @@ func QuaternionSlerp(from, to Quaternion, factor Float) Quaternion {
 			return r
 		}
 		sqrSinHalfTheta := 1.0 - cosHalfTheta*cosHalfTheta
-		if sqrSinHalfTheta <= math.SmallestNonzeroFloat32 {
+		if sqrSinHalfTheta <= FloatSmallestNonzero {
 			s := 1.0 - factor
 			r[Qw] = s*w + factor*r.W()
 			r[Qx] = s*x + factor*r.X()
@@ -289,10 +265,7 @@ func (q Quaternion) Multiply(rhs Quaternion) Quaternion {
 }
 
 func (q *Quaternion) MultiplyAssign(rhs Quaternion) {
-	q[Qw] = q.W()*rhs.W() - q.X()*rhs.X() - q.Y()*rhs.Y() - q.Z()*rhs.Z()
-	q[Qx] = q.W()*rhs.X() + q.X()*rhs.W() + q.Y()*rhs.Z() - q.Z()*rhs.Y()
-	q[Qy] = q.W()*rhs.Y() - q.X()*rhs.Z() + q.Y()*rhs.W() + q.Z()*rhs.X()
-	q[Qz] = q.W()*rhs.Z() + q.X()*rhs.Y() - q.Y()*rhs.X() + q.Z()*rhs.W()
+	*q = q.Multiply(rhs)
 }
 
 func (q Quaternion) MultiplyVec3(rhs Vec3) Vec3 {
@@ -323,41 +296,59 @@ func (q *Quaternion) AddAssign(rhs Quaternion) {
 	q[Qz] = q.Z() + rhs.Z()
 }
 
+// QuatAngleBetween returns the shortest rotation between two nonzero directions.
 func QuatAngleBetween(lhs, rhs Vec3) Quaternion {
-	// It is important that the inputs are of equal length when
-	// calculating the half-way vector.
-	kCosTheta := Vec3Dot(lhs, rhs)
-	k := Sqrt(Pow(lhs.Length(), 2) * Pow(rhs.Length(), 2))
-	// TODO:  Approx here
-	if kCosTheta/k == -1.0 {
-		// 180 degree rotation around any orthogonal vector
-		o := lhs.Orthogonal()
-		oNorm := o.Normal()
-		return Quaternion{0, oNorm.X(), oNorm.Y(), oNorm.Z()}
+	dot := lhs.Dot(rhs)
+	cross := lhs.Cross(rhs)
+	if dot < 0 {
+		// Near a half turn, cancellation in the cross product can tilt
+		// the axis toward lhs. Remove that component before normalizing.
+		cross.SubtractAssign(lhs.Scale(cross.Dot(lhs) / lhs.LengthSquared()))
 	}
-	c := Vec3Cross(lhs, rhs)
-	q := Quaternion{kCosTheta + k, c.X(), c.Y(), c.Z()}
-	q.Normalize()
-	return q
-}
-
-func QuaternionLookAt(from, to Vec3) Quaternion {
-	diff := to.Subtract(from)
-	direction := diff.Normal()
-	back := Vec3Backward()
-	dot := Vec3Dot(back, direction)
-	if Abs(dot-(-1.0)) < 0.000001 {
-		u := Vec3Up()
-		return QuaternionAxisAngle(u, Rad2Deg(Float(math.Pi)))
-	} else if Abs(dot-(1.0)) < 0.000001 {
+	sin := cross.Length()
+	if sin == 0 {
+		if dot < 0 {
+			axis := lhs.Orthogonal().Normal()
+			return Quaternion{0, axis.X(), axis.Y(), axis.Z()}
+		}
 		return QuaternionIdentity()
 	}
-	angle := -Rad2Deg(Acos(dot))
-	cross := Vec3Cross(back, direction)
-	nmlCross := cross.Normal()
-	return QuaternionAxisAngle(nmlCross, angle)
+	// atan2 retains the small deviation from a half turn when the cosine
+	// rounds to -1 and adding the length product to dot would cancel.
+	return QuaternionAxisAngle(cross.Shrink(sin), Atan2(sin, dot))
+}
+
+// Deprecated: Use QuaternionLookAtModel to rotate local +Z toward the target.
+func QuaternionLookAt(from, to Vec3) Quaternion { return QuaternionLookAtModel(from, to) }
+
+// QuaternionLookAtModel rotates +Z onto the nonzero direction to - from.
+func QuaternionLookAtModel(from, to Vec3) Quaternion {
+	return lookRotation(Vec3ModelForward(), to.Subtract(from).Normal())
+}
+
+// QuaternionLookAtView rotates -Z onto the nonzero direction to - from.
+func QuaternionLookAtView(from, to Vec3) Quaternion {
+	return lookRotation(Vec3ViewForward(), to.Subtract(from).Normal())
+}
+
+func lookRotation(axis, direction Vec3) Quaternion {
+	dot := Vec3Dot(axis, direction)
+	cross := Vec3Cross(axis, direction)
+	sin := cross.Length()
+	if sin == 0 {
+		if dot < 0 {
+			return QuaternionAxisAngle(Vec3Up(), math.Pi)
+		}
+		return QuaternionIdentity()
+	}
+	return QuaternionAxisAngle(cross.Normal(), Atan2(sin, dot))
 }
 
 func (q Quaternion) IsZero() bool {
-	return QuaternionApprox(q, Quaternion{})
+	return q == Quaternion{}
+}
+
+// Rotate transforms a vector by this quaternion.
+func (q Quaternion) Rotate(v Vec3) Vec3 {
+	return q.MultiplyVec3(v)
 }

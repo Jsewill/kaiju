@@ -2,6 +2,12 @@
 #define FRAGMENT_SHADER
 #define HAS_GBUFFER
 
+// Only the unblended, always-opaque material may update depth before
+// shading. Cutouts must evaluate the alpha test before writing depth.
+#ifdef KAIJU_OPAQUE
+layout(early_fragment_tests) in;
+#endif
+
 #define SAMPLER_COUNT   4 // color, normal, metallicRoughness, emissive
 #define SHADOW_SAMPLERS
 
@@ -14,90 +20,82 @@
 #define LAYOUT_FRAG_ROUGHNESS 6
 #define LAYOUT_FRAG_EMISSIVE 7
 
-#define LAYOUT_ALL_LIGHT_REQUIREMENTS 8
-
 #include "kaiju.glsl"
+#include "pbr_lighting.glsl"
+#include "scene_indirect.glsl"
+#include "sky_visibility.glsl"
+#ifdef KAIJU_RAY_SHADOWS
+#include "ray_receiver.glsl"
+#endif
+
+layout(location = 8) in flat ivec4 fragLightIds;
+
+vec3 pbrNormal(vec3 n, vec3 dpdx, vec3 dpdy, vec2 duvdx, vec2 duvdy, inout float variance) {
+	vec3 normalSample = textureGrad(textures[1], fragTexCoords, duvdx, duvdy).rgb;
+	#include "pbr_tangent_frame.glsl"
+}
 
 void main() {
-	vec3 V = normalize(fragTangentViewPos - fragTangentFragPos);
-	// Convert albedo from sRGB to linear space
-	//vec3 albedo = pow(texture(textures[0], fragTexCoords).rgb, 2.2);
-	vec3 albedo = texture(textures[0], fragTexCoords).rgb;
-	albedo.x = pow(albedo.x, 2.2);
-	albedo.y = pow(albedo.y, 2.2);
-	albedo.z = pow(albedo.z, 2.2);
-	vec3 N = texture(textures[1], fragTexCoords).rgb;
-	N = normalize(N * 2.0 - 1.0);
-	vec4 mrMap = texture(textures[2], fragTexCoords).rgba;
-	//float mMetallic = max(mrMap.b, fragMetallic);
-	//float mRoughness = max(mrMap.g, fragRoughness);
-	float mMetallic = mrMap.b;
-	float mRoughness = mrMap.g;
-	vec4 emission = vec4(texture(textures[3], fragTexCoords).rgb * fragEmissive, 0.0);
-	//float occlusion = max(mrMap.r, occlusion);
-	float occlusion = 1.0;
-
-    processGBuffer(N);
-
-	vec3 F0 = vec3(0.04);
-	F0 = mix(F0, albedo, mMetallic);
-
-	// Reflectance equation
-	vec3 Lo = vec3(0.0);
-	for (int i = 0; i < fragLightCount; ++i) {
-		int lightIdx = fragLightIndexes[i];
-		LightInfo light = lightInfos[lightIdx];
-		vec3 fltPos = fragLightTPos[i];
-		vec3 fltDir = fragLightTDir[i];
-		vec4 fplSpace = fragPosLightSpace[i];
-		// Calculate per-light radiance
-		vec3 L = normalize(fltPos - fragTangentFragPos);
-		vec3 H = normalize(V + L);
-		float attenuation = 1.0;
-		float lightShadow = 0.0;
-		if (light.type == 0) {
-			attenuation = light.intensity;
-			lightShadow = directShadowCalculation(N, fltDir, lightIdx, light.farPlane);
-		} else if (light.type == 1) {
-			float d = length(fltPos - fragTangentFragPos);
-			attenuation = light.intensity / (light.constant +
-				light.linear * d + light.quadratic * (d * d));
-			lightShadow = pointShadowCalculation(fragPos, light.position, light.farPlane, lightIdx, fragNormal);
-		} else if (light.type == 2) {
-			float d = length(fltPos - fragTangentFragPos);
-			attenuation = light.intensity / (light.constant +
-				light.linear * d + light.quadratic * (d * d));
-			// Spotlight (soft edges)
-			vec3 fragDir = normalize(fragPos - light.position);
-			float theta = dot(light.direction, fragDir);
-			//float theta = dot(L, fltDir);
-			float epsilon = (light.cutoff - light.outerCutoff);
-			float intensity = clamp((theta - light.outerCutoff) / epsilon, 0.0, 1.0);
-			attenuation *= intensity;
-			lightShadow = spotShadowCalculation(fplSpace, N, fltDir, light.nearPlane, light.farPlane, lightIdx);
-		}
-		vec3 radiance = light.diffuse * attenuation;
-		// Cook-torrance brdf
-		float NDF = distributionGGX(N, H, mRoughness);
-		float G = geometrySmith(N, V, L, mRoughness);
-		vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-		
-		vec3 kS = F;
-		vec3 kD = vec3(1.0) - kS;
-		kD *= 1.0 - mMetallic;
-		
-		vec3 numerator = NDF * G * F;
-		float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0);
-		vec3 specular = numerator / max(denominator, 0.001);
-			
-		// Add to outgoing radiance Lo
-		float visibility = 1.0 - lightShadow;
-		float NdotL = max(dot(N, L), 0.0);
-		Lo += (kD * albedo / PI + specular) * radiance * NdotL * visibility;
+	vec4 baseSample = texture(textures[0], fragTexCoords);
+	// Derivatives are undefined after divergent alpha rejection. Keep the
+	// remaining texture fetches after the discard, with explicit gradients.
+	vec3 dpdx = dFdx(fragPos);
+	vec3 dpdy = dFdy(fragPos);
+#ifdef KAIJU_OPAQUE
+	// Use the actual triangle, independent of the normal map or smoothing.
+	vec3 face = cross(dpdx, dpdy);
+	receiverPlane = face * inversesqrt(max(dot(face, face), 1e-30));
+#endif
+	vec2 duvdx = dFdx(fragTexCoords);
+	vec2 duvdy = dFdy(fragTexCoords);
+	float variance = 0.0;
+	if (reflectionSettings.y > 0.0) {
+		vec3 dx = dFdx(fragNormal), dy = dFdy(fragNormal);
+		variance = (dot(dx, dx) + dot(dy, dy)) / 12.0;
 	}
-	vec3 ambient = vec3(0.03) * albedo * occlusion;
-	vec3 color = ambient + Lo;
-	color = color / (color + vec3(1.0));
-	color = pow(color, vec3(1.0/2.2));
-	outColor = (vec4(color, 1.0) * fragColor) + emission;
+	float alpha = clamp(baseSample.a * fragColor.a, 0.0, 1.0);
+#ifdef MASKED
+	if (alpha < 0.5) discard;
+	alpha = 1.0;
+#endif
+
+	vec3 albedo = clamp(pbrSrgbToLinear(baseSample.rgb) * fragColor.rgb, 0.0, 1.0);
+	vec4 mrSample = textureGrad(textures[2], fragTexCoords, duvdx, duvdy);
+	float metallic = clamp(mrSample.b * max(fragMetallic, 0.0), 0.0, 1.0);
+	float roughness = clamp(mrSample.g * max(fragRoughness, PBR_MIN_ROUGHNESS), PBR_MIN_ROUGHNESS, 1.0);
+	float occlusion = clamp(mrSample.r, 0.0, 1.0);
+	// The emissive scale is constant across an instance. Non-emissive
+	// materials need neither the texture lookup nor the sRGB conversion.
+	vec3 emission = vec3(0.0);
+	if (fragEmissive > 0.0) {
+		emission = pbrSrgbToLinear(textureGrad(textures[3], fragTexCoords, duvdx, duvdy).rgb)
+			* fragEmissive;
+	}
+
+	vec3 geometricNormal = pbrSafeNormalize(fragNormal, vec3(0.0, 1.0, 0.0));
+	vec3 N = pbrNormal(geometricNormal, dpdx, dpdy, duvdx, duvdy, variance);
+	if (reflectionSettings.y > 0.0) {
+		// Add variance in squared GGX width, with an upper bound on blur.
+		float a = roughness * roughness;
+		roughness = sqrt(sqrt(min(1.0, a*a + min(0.18, variance * reflectionSettings.y))));
+	}
+	float transmission = 0.0;
+#ifdef MASKED
+	if (!gl_FrontFacing) N = -N;
+	// ShaderDataPBRFlagTransmission opts into using the ORM alpha channel.
+	// Existing masked materials commonly have an unused alpha of one.
+	const uint transmissionFlag = 1u << 1;
+	if (sceneSky.w > 0.0 && (fragFlags & transmissionFlag) != 0u) {
+		transmission = clamp(sceneGround.w * mrSample.a, 0.0, 1.0);
+	}
+#endif
+	vec3 V = pbrSafeNormalize(cameraPosition.xyz - fragPos, N);
+
+	processGBuffer(N);
+	#include "pbr_shade.glsl"
+#ifdef KAIJU_OPAQUE
+	outColor = vec4(color, 1.0);
+#else
+	processFinalColor(vec4(color, alpha));
+#endif
 }

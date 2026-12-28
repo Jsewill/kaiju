@@ -1,48 +1,17 @@
 /******************************************************************************/
 /* shader_pipeline.go                                                         */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/klib"
-	"kaijuengine.com/platform/profiler/tracing"
-	vk "kaijuengine.com/rendering/vulkan"
-	"kaijuengine.com/rendering/vulkan_const"
 	"log/slog"
-	"unsafe"
+
+	"kaijuengine.com/klib"
+	"kaijuengine.com/rendering/gpu_enums"
+	"kaijuengine.com/rendering/gpu_types"
 )
 
 type ShaderPipelineData struct {
@@ -156,17 +125,17 @@ type ShaderPipelineDataCompiled struct {
 }
 
 type ShaderPipelineInputAssemblyCompiled struct {
-	Topology         vulkan_const.PrimitiveTopology
-	PrimitiveRestart vk.Bool32
+	Topology         gpu_enums.PrimitiveTopology
+	PrimitiveRestart bool
 }
 
 type ShaderPipelinePipelineRasterizationCompiled struct {
-	DepthClampEnable        vk.Bool32
-	DiscardEnable           vk.Bool32
-	PolygonMode             vulkan_const.PolygonMode
-	CullMode                vk.CullModeFlags
-	FrontFace               vulkan_const.FrontFace
-	DepthBiasEnable         vk.Bool32
+	DepthClampEnable        bool
+	DiscardEnable           bool
+	PolygonMode             gpu_enums.PolygonMode
+	CullMode                gpu_enums.CullModeFlags
+	FrontFace               gpu_enums.FrontFace
+	DepthBiasEnable         bool
 	DepthBiasConstantFactor float32
 	DepthBiasClamp          float32
 	DepthBiasSlopeFactor    float32
@@ -174,27 +143,27 @@ type ShaderPipelinePipelineRasterizationCompiled struct {
 }
 
 type ShaderPipelinePipelineMultisampleCompiled struct {
-	RasterizationSamples  vulkan_const.SampleCountFlagBits
-	SampleShadingEnable   vk.Bool32
+	RasterizationSamples  gpu_types.SampleCountFlags
+	SampleShadingEnable   bool
 	MinSampleShading      float32
-	AlphaToCoverageEnable vk.Bool32
-	AlphaToOneEnable      vk.Bool32
+	AlphaToCoverageEnable bool
+	AlphaToOneEnable      bool
 }
 
 type ShaderPipelineColorBlendCompiled struct {
-	LogicOpEnable  vk.Bool32
-	LogicOp        vulkan_const.LogicOp
+	LogicOpEnable  bool
+	LogicOp        gpu_enums.LogicOp
 	BlendConstants [4]float32
 }
 
 type ShaderPipelineDepthStencilCompiled struct {
-	DepthTestEnable       vk.Bool32
-	DepthWriteEnable      vk.Bool32
-	DepthCompareOp        vulkan_const.CompareOp
-	DepthBoundsTestEnable vk.Bool32
-	StencilTestEnable     vk.Bool32
-	Front                 vk.StencilOpState
-	Back                  vk.StencilOpState
+	DepthTestEnable       bool
+	DepthWriteEnable      bool
+	DepthCompareOp        gpu_enums.CompareOp
+	DepthBoundsTestEnable bool
+	StencilTestEnable     bool
+	Front                 gpu_enums.StencilOpState
+	Back                  gpu_enums.StencilOpState
 	MinDepthBounds        float32
 	MaxDepthBounds        float32
 }
@@ -205,54 +174,54 @@ type ShaderPipelineTessellationCompiled struct {
 
 type ShaderPipelineGraphicsPipelineCompiled struct {
 	Subpass             uint32
-	PipelineCreateFlags vk.PipelineCreateFlags
+	PipelineCreateFlags gpu_enums.PipelineCreateFlags
 }
 
 type ShaderPipelinePushConstantCompiled struct {
 	Size       uint32
-	StageFlags vk.ShaderStageFlags
+	StageFlags gpu_enums.ShaderStageFlags
 }
 
 type ShaderPipelineColorBlendAttachmentsCompiled struct {
-	BlendEnable         vk.Bool32
-	SrcColorBlendFactor vulkan_const.BlendFactor
-	DstColorBlendFactor vulkan_const.BlendFactor
-	ColorBlendOp        vulkan_const.BlendOp
-	SrcAlphaBlendFactor vulkan_const.BlendFactor
-	DstAlphaBlendFactor vulkan_const.BlendFactor
-	AlphaBlendOp        vulkan_const.BlendOp
-	ColorWriteMask      vk.ColorComponentFlags
+	BlendEnable         bool
+	SrcColorBlendFactor gpu_enums.BlendFactor
+	DstColorBlendFactor gpu_enums.BlendFactor
+	ColorBlendOp        gpu_enums.BlendOp
+	SrcAlphaBlendFactor gpu_enums.BlendFactor
+	DstAlphaBlendFactor gpu_enums.BlendFactor
+	AlphaBlendOp        gpu_enums.BlendOp
+	ColorWriteMask      gpu_enums.ColorComponentFlags
 }
 
 func (d *ShaderPipelineData) Compile(device *GPUPhysicalDevice) ShaderPipelineDataCompiled {
 	c := ShaderPipelineDataCompiled{
 		Name: d.Name,
 		InputAssembly: ShaderPipelineInputAssemblyCompiled{
-			Topology:         d.InputAssembly.TopologyToVK(),
-			PrimitiveRestart: boolToVkBool(d.InputAssembly.PrimitiveRestart),
+			Topology:         d.InputAssembly.TopologyToGPU(),
+			PrimitiveRestart: d.InputAssembly.PrimitiveRestart,
 		},
 		Rasterization: ShaderPipelinePipelineRasterizationCompiled{
-			DepthClampEnable:        boolToVkBool(d.Rasterization.DepthClampEnable),
-			DiscardEnable:           boolToVkBool(d.Rasterization.RasterizerDiscardEnable),
-			PolygonMode:             d.Rasterization.PolygonModeToVK(),
-			CullMode:                vk.CullModeFlags(d.Rasterization.CullModeToVK()),
-			FrontFace:               d.Rasterization.FrontFaceToVK(),
-			DepthBiasEnable:         boolToVkBool(d.Rasterization.DepthBiasEnable),
+			DepthClampEnable:        d.Rasterization.DepthClampEnable,
+			DiscardEnable:           d.Rasterization.RasterizerDiscardEnable,
+			PolygonMode:             d.Rasterization.PolygonModeToGPU(),
+			CullMode:                d.Rasterization.CullModeToGPU(),
+			FrontFace:               d.Rasterization.FrontFaceToGPU(),
+			DepthBiasEnable:         d.Rasterization.DepthBiasEnable,
 			DepthBiasConstantFactor: d.Rasterization.DepthBiasConstantFactor,
 			DepthBiasClamp:          d.Rasterization.DepthBiasClamp,
 			DepthBiasSlopeFactor:    d.Rasterization.DepthBiasSlopeFactor,
 			LineWidth:               d.Rasterization.LineWidth,
 		},
 		Multisample: ShaderPipelinePipelineMultisampleCompiled{
-			RasterizationSamples:  vulkan_const.SampleCountFlagBits(d.Multisample.RasterizationSamplesToVK(device).toVulkan()),
-			SampleShadingEnable:   boolToVkBool(d.Multisample.SampleShadingEnable),
+			RasterizationSamples:  d.Multisample.RasterizationSamplesToGPU(device),
+			SampleShadingEnable:   d.Multisample.SampleShadingEnable,
 			MinSampleShading:      d.Multisample.MinSampleShading,
-			AlphaToCoverageEnable: boolToVkBool(d.Multisample.AlphaToCoverageEnable),
-			AlphaToOneEnable:      boolToVkBool(d.Multisample.AlphaToOneEnable),
+			AlphaToCoverageEnable: d.Multisample.AlphaToCoverageEnable,
+			AlphaToOneEnable:      d.Multisample.AlphaToOneEnable,
 		},
 		ColorBlend: ShaderPipelineColorBlendCompiled{
-			LogicOpEnable: boolToVkBool(d.ColorBlend.LogicOpEnable),
-			LogicOp:       d.ColorBlend.LogicOpToVK(),
+			LogicOpEnable: d.ColorBlend.LogicOpEnable,
+			LogicOp:       d.ColorBlend.LogicOpToGPU(),
 			BlendConstants: [4]float32{
 				d.ColorBlend.BlendConstants0,
 				d.ColorBlend.BlendConstants1,
@@ -262,25 +231,25 @@ func (d *ShaderPipelineData) Compile(device *GPUPhysicalDevice) ShaderPipelineDa
 		},
 		ColorBlendAttachments: make([]ShaderPipelineColorBlendAttachmentsCompiled, len(d.ColorBlendAttachments)),
 		DepthStencil: ShaderPipelineDepthStencilCompiled{
-			DepthTestEnable:       boolToVkBool(d.DepthStencil.DepthTestEnable),
-			DepthWriteEnable:      boolToVkBool(d.DepthStencil.DepthWriteEnable),
-			DepthCompareOp:        compareOpToVK(d.DepthStencil.DepthCompareOp),
-			DepthBoundsTestEnable: boolToVkBool(d.DepthStencil.DepthBoundsTestEnable),
-			StencilTestEnable:     boolToVkBool(d.DepthStencil.StencilTestEnable),
-			Front: vk.StencilOpState{
-				FailOp:      stencilOpToVK(d.DepthStencil.FrontFailOp),
-				PassOp:      stencilOpToVK(d.DepthStencil.FrontPassOp),
-				DepthFailOp: stencilOpToVK(d.DepthStencil.FrontDepthFailOp),
-				CompareOp:   compareOpToVK(d.DepthStencil.FrontCompareOp),
+			DepthTestEnable:       d.DepthStencil.DepthTestEnable,
+			DepthWriteEnable:      d.DepthStencil.DepthWriteEnable,
+			DepthCompareOp:        compareOpToGPU(d.DepthStencil.DepthCompareOp),
+			DepthBoundsTestEnable: d.DepthStencil.DepthBoundsTestEnable,
+			StencilTestEnable:     d.DepthStencil.StencilTestEnable,
+			Front: gpu_enums.StencilOpState{
+				FailOp:      stencilOpToGPU(d.DepthStencil.FrontFailOp),
+				PassOp:      stencilOpToGPU(d.DepthStencil.FrontPassOp),
+				DepthFailOp: stencilOpToGPU(d.DepthStencil.FrontDepthFailOp),
+				CompareOp:   compareOpToGPU(d.DepthStencil.FrontCompareOp),
 				CompareMask: d.DepthStencil.FrontCompareMask,
 				WriteMask:   d.DepthStencil.FrontWriteMask,
 				Reference:   d.DepthStencil.FrontReference,
 			},
-			Back: vk.StencilOpState{
-				FailOp:      stencilOpToVK(d.DepthStencil.BackFailOp),
-				PassOp:      stencilOpToVK(d.DepthStencil.BackPassOp),
-				DepthFailOp: stencilOpToVK(d.DepthStencil.BackDepthFailOp),
-				CompareOp:   compareOpToVK(d.DepthStencil.BackCompareOp),
+			Back: gpu_enums.StencilOpState{
+				FailOp:      stencilOpToGPU(d.DepthStencil.BackFailOp),
+				PassOp:      stencilOpToGPU(d.DepthStencil.BackPassOp),
+				DepthFailOp: stencilOpToGPU(d.DepthStencil.BackDepthFailOp),
+				CompareOp:   compareOpToGPU(d.DepthStencil.BackCompareOp),
 				CompareMask: d.DepthStencil.BackCompareMask,
 				WriteMask:   d.DepthStencil.BackWriteMask,
 				Reference:   d.DepthStencil.BackReference,
@@ -289,28 +258,28 @@ func (d *ShaderPipelineData) Compile(device *GPUPhysicalDevice) ShaderPipelineDa
 			MaxDepthBounds: d.DepthStencil.MaxDepthBounds,
 		},
 		Tessellation: ShaderPipelineTessellationCompiled{
-			PatchControlPoints: d.Tessellation.PatchControlPointsToVK(),
+			PatchControlPoints: d.Tessellation.PatchControlPointsToGPU(),
 		},
 		GraphicsPipeline: ShaderPipelineGraphicsPipelineCompiled{
 			Subpass:             d.GraphicsPipeline.Subpass,
-			PipelineCreateFlags: d.GraphicsPipeline.PipelineCreateFlagsToVK(),
+			PipelineCreateFlags: d.GraphicsPipeline.PipelineCreateFlagsToGPU(),
 		},
 		PushConstant: ShaderPipelinePushConstantCompiled{
 			Size:       d.PushConstant.Size,
-			StageFlags: d.PushConstant.ShaderStageFlagsToVK(),
+			StageFlags: d.PushConstant.ShaderStageFlagsToGPU(),
 		},
 	}
 	for i := range d.ColorBlendAttachments {
 		from := &d.ColorBlendAttachments[i]
 		c.ColorBlendAttachments[i] = ShaderPipelineColorBlendAttachmentsCompiled{
-			BlendEnable:         from.BlendEnableToVK(),
-			SrcColorBlendFactor: from.SrcColorBlendFactorToVK(),
-			DstColorBlendFactor: from.DstColorBlendFactorToVK(),
-			ColorBlendOp:        from.ColorBlendOpToVK(),
-			SrcAlphaBlendFactor: from.SrcAlphaBlendFactorToVK(),
-			DstAlphaBlendFactor: from.DstAlphaBlendFactorToVK(),
-			AlphaBlendOp:        from.AlphaBlendOpToVK(),
-			ColorWriteMask:      vk.ColorComponentFlags(from.ColorWriteMaskToVK()),
+			BlendEnable:         from.BlendEnable,
+			SrcColorBlendFactor: from.SrcColorBlendFactorToGPU(),
+			DstColorBlendFactor: from.DstColorBlendFactorToGPU(),
+			ColorBlendOp:        from.ColorBlendOpToGPU(),
+			SrcAlphaBlendFactor: from.SrcAlphaBlendFactorToGPU(),
+			DstAlphaBlendFactor: from.DstAlphaBlendFactorToGPU(),
+			AlphaBlendOp:        from.AlphaBlendOpToGPU(),
+			ColorWriteMask:      from.ColorWriteMaskToGPU(),
 		}
 	}
 	return c
@@ -340,40 +309,72 @@ func (a *ShaderPipelineColorBlendAttachments) ListAlphaBlendOp() []string {
 	return klib.MapKeysSorted(StringVkBlendOp)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) BlendEnableToVK() vk.Bool32 {
-	return boolToVkBool(a.BlendEnable)
+func (a *ShaderPipelineColorBlendAttachments) SrcColorBlendFactorToGPU() gpu_enums.BlendFactor {
+	return blendFactorToGPU(a.SrcColorBlendFactor)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) SrcColorBlendFactorToVK() vulkan_const.BlendFactor {
-	return blendFactorToVK(a.SrcColorBlendFactor)
+func (a *ShaderPipelineColorBlendAttachments) DstColorBlendFactorToGPU() gpu_enums.BlendFactor {
+	return blendFactorToGPU(a.DstColorBlendFactor)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) DstColorBlendFactorToVK() vulkan_const.BlendFactor {
-	return blendFactorToVK(a.DstColorBlendFactor)
+func (a *ShaderPipelineColorBlendAttachments) ColorBlendOpToGPU() gpu_enums.BlendOp {
+	return blendOpToGPU(a.ColorBlendOp)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) ColorBlendOpToVK() vulkan_const.BlendOp {
-	return blendOpToVK(a.ColorBlendOp)
+func (a *ShaderPipelineColorBlendAttachments) SrcAlphaBlendFactorToGPU() gpu_enums.BlendFactor {
+	return blendFactorToGPU(a.SrcAlphaBlendFactor)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) SrcAlphaBlendFactorToVK() vulkan_const.BlendFactor {
-	return blendFactorToVK(a.SrcAlphaBlendFactor)
+func (a *ShaderPipelineColorBlendAttachments) DstAlphaBlendFactorToGPU() gpu_enums.BlendFactor {
+	return blendFactorToGPU(a.DstAlphaBlendFactor)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) DstAlphaBlendFactorToVK() vulkan_const.BlendFactor {
-	return blendFactorToVK(a.DstAlphaBlendFactor)
+func (a *ShaderPipelineColorBlendAttachments) AlphaBlendOpToGPU() gpu_enums.BlendOp {
+	return blendOpToGPU(a.AlphaBlendOp)
 }
 
-func (a *ShaderPipelineColorBlendAttachments) AlphaBlendOpToVK() vulkan_const.BlendOp {
-	return blendOpToVK(a.AlphaBlendOp)
-}
-
-func (a *ShaderPipelineColorBlendAttachments) ColorWriteMaskToVK() vulkan_const.ColorComponentFlagBits {
-	mask := vulkan_const.ColorComponentFlagBits(0)
+func (a *ShaderPipelineColorBlendAttachments) ColorWriteMaskToGPU() gpu_enums.ColorComponentFlags {
+	mask := gpu_enums.ColorComponentFlags(0)
 	for i := range a.ColorWriteMask {
-		mask |= StringVkColorComponentFlagBits[a.ColorWriteMask[i]]
+		mask |= gpu_enums.ColorComponentFlags(StringVkColorComponentFlagBits[a.ColorWriteMask[i]])
 	}
 	return mask
+}
+
+func blendFactorToGPU(val string) gpu_enums.BlendFactor {
+	if res, ok := StringVkBlendFactor[val]; ok {
+		return gpu_enums.BlendFactor(res)
+	} else if val != "" {
+		slog.Warn("invalid string for vkBlendFactor", "value", val)
+	}
+	return 0
+}
+
+func blendOpToGPU(val string) gpu_enums.BlendOp {
+	if res, ok := StringVkBlendOp[val]; ok {
+		return gpu_enums.BlendOp(res)
+	} else if val != "" {
+		slog.Warn("invalid string for vkBlendOp", "value", val)
+	}
+	return 0
+}
+
+func compareOpToGPU(val string) gpu_enums.CompareOp {
+	if res, ok := StringVkCompareOp[val]; ok {
+		return gpu_enums.CompareOp(res)
+	} else if val != "" {
+		slog.Warn("invalid string for vkCompareOp", "value", val)
+	}
+	return 0
+}
+
+func stencilOpToGPU(val string) gpu_enums.StencilOp {
+	if res, ok := StringVkStencilOp[val]; ok {
+		return gpu_enums.StencilOp(res)
+	} else if val != "" {
+		slog.Warn("invalid string for vkStencilOpKeep", "value", val)
+	}
+	return 0
 }
 
 func (s ShaderPipelineData) ListTopology() []string {
@@ -448,101 +449,53 @@ func (s ShaderPipelineData) ListPatchControlPoints() []string {
 	return klib.MapKeysSorted(StringVkPatchControlPoints)
 }
 
-func (s *ShaderPipelineData) PrimitiveRestartToVK() vk.Bool32 {
-	return boolToVkBool(s.InputAssembly.PrimitiveRestart)
-}
-
-func (s *ShaderPipelineData) DepthClampEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.Rasterization.DepthClampEnable)
-}
-
-func (s *ShaderPipelineData) RasterizerDiscardEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.Rasterization.RasterizerDiscardEnable)
-}
-
-func (s *ShaderPipelineData) DepthBiasEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.Rasterization.DepthBiasEnable)
-}
-
-func (s *ShaderPipelineData) SampleShadingEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.Multisample.SampleShadingEnable)
-}
-
-func (s *ShaderPipelineData) AlphaToCoverageEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.Multisample.AlphaToCoverageEnable)
-}
-
-func (s *ShaderPipelineData) AlphaToOneEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.Multisample.AlphaToOneEnable)
-}
-
-func (s *ShaderPipelineData) LogicOpEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.ColorBlend.LogicOpEnable)
-}
-
-func (s *ShaderPipelineData) DepthTestEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.DepthStencil.DepthTestEnable)
-}
-
-func (s *ShaderPipelineData) DepthWriteEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.DepthStencil.DepthWriteEnable)
-}
-
-func (s *ShaderPipelineData) DepthBoundsTestEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.DepthStencil.DepthBoundsTestEnable)
-}
-
-func (s *ShaderPipelineData) StencilTestEnableToVK() vk.Bool32 {
-	return boolToVkBool(s.DepthStencil.StencilTestEnable)
-}
-
-func (s *ShaderPipelineInputAssembly) TopologyToVK() vulkan_const.PrimitiveTopology {
+func (s *ShaderPipelineInputAssembly) TopologyToGPU() gpu_enums.PrimitiveTopology {
 	if res, ok := StringVkPrimitiveTopology[s.Topology]; ok {
-		return res
+		return gpu_enums.PrimitiveTopology(res)
 	} else if s.Topology != "" {
 		slog.Warn("invalid string for vkPrimitiveTopology", "value", s.Topology)
 	}
-	return vulkan_const.PrimitiveTopologyTriangleList
+	return gpu_enums.PrimitiveTopologyTriangleList
 }
 
-func (s *ShaderPipelinePipelineRasterization) PolygonModeToVK() vulkan_const.PolygonMode {
+func (s *ShaderPipelinePipelineRasterization) PolygonModeToGPU() gpu_enums.PolygonMode {
 	if res, ok := StringVkPolygonMode[s.PolygonMode]; ok {
-		return res
+		return gpu_enums.PolygonMode(res)
 	} else if s.PolygonMode != "" {
 		slog.Warn("invalid string for vkPolygonMode", "value", s.PolygonMode)
 	}
-	return vulkan_const.PolygonModeFill
+	return gpu_enums.PolygonModeFill
 }
 
-func (s *ShaderPipelinePipelineRasterization) CullModeToVK() vulkan_const.CullModeFlagBits {
+func (s *ShaderPipelinePipelineRasterization) CullModeToGPU() gpu_enums.CullModeFlags {
 	if res, ok := StringVkCullModeFlagBits[s.CullMode]; ok {
-		return res
+		return gpu_enums.CullModeFlags(res)
 	} else if s.CullMode != "" {
 		slog.Warn("invalid string for vkCullModeFlagBits", "value", s.CullMode)
 	}
-	return vulkan_const.CullModeFrontBit
+	return gpu_enums.CullModeFrontBit
 }
 
-func (s *ShaderPipelinePipelineRasterization) FrontFaceToVK() vulkan_const.FrontFace {
+func (s *ShaderPipelinePipelineRasterization) FrontFaceToGPU() gpu_enums.FrontFace {
 	if res, ok := StringVkFrontFace[s.FrontFace]; ok {
-		return res
+		return gpu_enums.FrontFace(res)
 	} else if s.FrontFace != "" {
 		slog.Warn("invalid string for vkFrontFace", "value", s.FrontFace)
 	}
-	return vulkan_const.FrontFaceClockwise
+	return gpu_enums.FrontFaceClockwise
 }
 
-func (s *ShaderPipelinePipelineMultisample) RasterizationSamplesToVK(device *GPUPhysicalDevice) GPUSampleCountFlags {
-	return sampleCountToVK(s.RasterizationSamples, device)
+func (s *ShaderPipelinePipelineMultisample) RasterizationSamplesToGPU(device *GPUPhysicalDevice) gpu_types.SampleCountFlags {
+	return sampleCountToGpu(s.RasterizationSamples, device)
 }
 
-func (s *ShaderPipelineColorBlend) LogicOpToVK() vulkan_const.LogicOp {
+func (s *ShaderPipelineColorBlend) LogicOpToGPU() gpu_enums.LogicOp {
 	if res, ok := StringVkLogicOp[s.LogicOp]; ok {
-		return res
+		return gpu_enums.LogicOp(res)
 	} else if s.LogicOp != "" {
 		slog.Warn("invalid string for vkLogicOp", "value", s.LogicOp)
 	}
-	return vulkan_const.LogicOpCopy
+	return gpu_enums.LogicOpCopy
 }
 
 func (s *ShaderPipelineData) BlendConstants() [4]float32 {
@@ -554,7 +507,7 @@ func (s *ShaderPipelineData) BlendConstants() [4]float32 {
 	}
 }
 
-func (s *ShaderPipelineTessellation) PatchControlPointsToVK() uint32 {
+func (s *ShaderPipelineTessellation) PatchControlPointsToGPU() uint32 {
 	if res, ok := StringVkPatchControlPoints[s.PatchControlPoints]; ok {
 		return res
 	} else if s.PatchControlPoints != "" {
@@ -563,227 +516,44 @@ func (s *ShaderPipelineTessellation) PatchControlPointsToVK() uint32 {
 	return 3
 }
 
-// TODO:  This and the BackStencilOpStateToVK are duplicates because of a bad
+// TODO:  This and the BackStencilOpStateToGPU are duplicates because of a bad
 // structure setup, please fix later
-func (s *ShaderPipelineData) FrontStencilOpStateToVK() vk.StencilOpState {
-	return vk.StencilOpState{
-		FailOp:      stencilOpToVK(s.DepthStencil.FrontFailOp),
-		PassOp:      stencilOpToVK(s.DepthStencil.FrontPassOp),
-		DepthFailOp: stencilOpToVK(s.DepthStencil.FrontDepthFailOp),
-		CompareOp:   compareOpToVK(s.DepthStencil.FrontCompareOp),
+func (s *ShaderPipelineData) FrontStencilOpStateToGPU() gpu_enums.StencilOpState {
+	return gpu_enums.StencilOpState{
+		FailOp:      stencilOpToGPU(s.DepthStencil.FrontFailOp),
+		PassOp:      stencilOpToGPU(s.DepthStencil.FrontPassOp),
+		DepthFailOp: stencilOpToGPU(s.DepthStencil.FrontDepthFailOp),
+		CompareOp:   compareOpToGPU(s.DepthStencil.FrontCompareOp),
 		CompareMask: s.DepthStencil.FrontCompareMask,
 		WriteMask:   s.DepthStencil.FrontWriteMask,
 		Reference:   s.DepthStencil.FrontReference,
 	}
 }
 
-func (s *ShaderPipelineData) BackStencilOpStateToVK() vk.StencilOpState {
-	return vk.StencilOpState{
-		FailOp:      stencilOpToVK(s.DepthStencil.BackFailOp),
-		PassOp:      stencilOpToVK(s.DepthStencil.BackPassOp),
-		DepthFailOp: stencilOpToVK(s.DepthStencil.BackDepthFailOp),
-		CompareOp:   compareOpToVK(s.DepthStencil.BackCompareOp),
+func (s *ShaderPipelineData) BackStencilOpStateToGPU() gpu_enums.StencilOpState {
+	return gpu_enums.StencilOpState{
+		FailOp:      stencilOpToGPU(s.DepthStencil.BackFailOp),
+		PassOp:      stencilOpToGPU(s.DepthStencil.BackPassOp),
+		DepthFailOp: stencilOpToGPU(s.DepthStencil.BackDepthFailOp),
+		CompareOp:   compareOpToGPU(s.DepthStencil.BackCompareOp),
 		CompareMask: s.DepthStencil.BackCompareMask,
 		WriteMask:   s.DepthStencil.BackWriteMask,
 		Reference:   s.DepthStencil.BackReference,
 	}
 }
 
-func (s *ShaderPipelineGraphicsPipeline) PipelineCreateFlagsToVK() vk.PipelineCreateFlags {
-	mask := vulkan_const.PipelineCreateFlagBits(0)
+func (s *ShaderPipelineGraphicsPipeline) PipelineCreateFlagsToGPU() gpu_enums.PipelineCreateFlags {
+	mask := gpu_enums.PipelineCreateFlags(0)
 	for i := range s.PipelineCreateFlags {
-		mask |= StringVkPipelineCreateFlagBits[s.PipelineCreateFlags[i]]
+		mask |= gpu_enums.PipelineCreateFlags(StringVkPipelineCreateFlagBits[s.PipelineCreateFlags[i]])
 	}
-	return vk.PipelineCreateFlags(mask)
+	return mask
 }
 
-func (s *ShaderPipelinePushConstant) ShaderStageFlagsToVK() vk.ShaderStageFlags {
-	mask := vulkan_const.ShaderStageFlagBits(0)
+func (s *ShaderPipelinePushConstant) ShaderStageFlagsToGPU() gpu_enums.ShaderStageFlags {
+	mask := gpu_enums.ShaderStageFlags(0)
 	for i := range s.StageFlags {
-		mask |= StringVkShaderStageFlagBits[s.StageFlags[i]]
+		mask |= gpu_enums.ShaderStageFlags(StringVkShaderStageFlagBits[s.StageFlags[i]])
 	}
-	return vk.ShaderStageFlags(mask)
-}
-
-func (s *ShaderPipelineDataCompiled) ConstructPipeline(device *GPUDevice, shader *Shader, renderPass *RenderPass, stages []vk.PipelineShaderStageCreateInfo) bool {
-	defer tracing.NewRegion("ShaderPipelineDataCompiled.ConstructPipeline").End()
-	pSetLayout := vk.DescriptorSetLayout(shader.RenderId.descriptorSetLayout.handle)
-	pipelineLayoutInfo := vk.PipelineLayoutCreateInfo{
-		SType:          vulkan_const.StructureTypePipelineLayoutCreateInfo,
-		Flags:          0, // PipelineLayoutCreateFlags
-		SetLayoutCount: 1,
-		PSetLayouts:    &pSetLayout,
-	}
-	if s.PushConstant.Size > 0 {
-		pushRanges := [1]vk.PushConstantRange{{
-			StageFlags: s.PushConstant.StageFlags,
-			Offset:     0,
-			Size:       s.PushConstant.Size,
-		}}
-		pipelineLayoutInfo.PushConstantRangeCount = 1
-		pipelineLayoutInfo.PPushConstantRanges = &pushRanges[0]
-	}
-	var pLayout vk.PipelineLayout
-	if vk.CreatePipelineLayout(vk.Device(device.LogicalDevice.handle), &pipelineLayoutInfo, nil, &pLayout) != vulkan_const.Success {
-		slog.Error("Failed to create pipeline layout")
-		return false
-	} else {
-		device.LogicalDevice.dbg.track(unsafe.Pointer(pLayout))
-	}
-	shader.RenderId.pipelineLayout.handle = unsafe.Pointer(pLayout)
-	bDesc := vertexGetBindingDescription(shader)
-	bDescCount := uint32(len(bDesc))
-	for i := uint32(1); i < bDescCount; i++ {
-		bDesc[i].Stride = uint32(device.PhysicalDevice.PadBufferSize(uintptr(bDesc[i].Stride)))
-	}
-	aDesc := vertexGetAttributeDescription(shader)
-	vertexInputInfo := vk.PipelineVertexInputStateCreateInfo{
-		SType:                           vulkan_const.StructureTypePipelineVertexInputStateCreateInfo,
-		VertexBindingDescriptionCount:   bDescCount,
-		VertexAttributeDescriptionCount: uint32(len(aDesc)),
-		PVertexBindingDescriptions:      &bDesc[0],
-		PVertexAttributeDescriptions:    &aDesc[0],
-	}
-	inputAssembly := vk.PipelineInputAssemblyStateCreateInfo{
-		SType:                  vulkan_const.StructureTypePipelineInputAssemblyStateCreateInfo,
-		Flags:                  0, // PipelineInputAssemblyStateCreateFlags
-		Topology:               s.InputAssembly.Topology,
-		PrimitiveRestartEnable: s.InputAssembly.PrimitiveRestart,
-	}
-	sce := device.LogicalDevice.SwapChain.Extent
-	viewport := vk.Viewport{
-		X:        0.0,
-		Y:        0.0,
-		Width:    float32(sce.Width()),
-		Height:   float32(sce.Height()),
-		MinDepth: 0.0,
-		MaxDepth: 1.0,
-	}
-	scissor := vk.Rect2D{
-		Offset: vk.Offset2D{X: 0, Y: 0},
-		Extent: vk.Extent2D{
-			Width:  uint32(sce.Width()),
-			Height: uint32(sce.Height()),
-		},
-	}
-	dynamicStates := []vulkan_const.DynamicState{
-		vulkan_const.DynamicStateViewport,
-		vulkan_const.DynamicStateScissor,
-	}
-	dynamicState := vk.PipelineDynamicStateCreateInfo{
-		SType:             vulkan_const.StructureTypePipelineDynamicStateCreateInfo,
-		DynamicStateCount: uint32(len(dynamicStates)),
-		PDynamicStates:    &dynamicStates[0],
-	}
-	viewportState := vk.PipelineViewportStateCreateInfo{
-		SType:         vulkan_const.StructureTypePipelineViewportStateCreateInfo,
-		ViewportCount: 1,
-		PViewports:    &viewport,
-		ScissorCount:  1,
-		PScissors:     &scissor,
-	}
-	rasterizer := vk.PipelineRasterizationStateCreateInfo{
-		SType:                   vulkan_const.StructureTypePipelineRasterizationStateCreateInfo,
-		Flags:                   0, // PipelineRasterizationStateCreateFlags
-		DepthClampEnable:        s.Rasterization.DepthClampEnable,
-		RasterizerDiscardEnable: s.Rasterization.DiscardEnable,
-		PolygonMode:             s.Rasterization.PolygonMode,
-		LineWidth:               s.Rasterization.LineWidth,
-		CullMode:                s.Rasterization.CullMode,
-		FrontFace:               s.Rasterization.FrontFace,
-		DepthBiasEnable:         s.Rasterization.DepthBiasEnable,
-		DepthBiasConstantFactor: s.Rasterization.DepthBiasConstantFactor,
-		DepthBiasClamp:          s.Rasterization.DepthBiasClamp,
-		DepthBiasSlopeFactor:    s.Rasterization.DepthBiasSlopeFactor,
-	}
-	multisampling := vk.PipelineMultisampleStateCreateInfo{
-		SType:                 vulkan_const.StructureTypePipelineMultisampleStateCreateInfo,
-		Flags:                 0, // PipelineMultisampleStateCreateFlags
-		SampleShadingEnable:   s.Multisample.SampleShadingEnable,
-		RasterizationSamples:  s.Multisample.RasterizationSamples,
-		MinSampleShading:      s.Multisample.MinSampleShading,
-		PSampleMask:           nil,
-		AlphaToCoverageEnable: s.Multisample.AlphaToCoverageEnable,
-		AlphaToOneEnable:      s.Multisample.AlphaToOneEnable,
-	}
-	colorBlendAttachment := make([]vk.PipelineColorBlendAttachmentState, len(s.ColorBlendAttachments))
-	for i := range s.ColorBlendAttachments {
-		colorBlendAttachment[i].BlendEnable = s.ColorBlendAttachments[i].BlendEnable
-		colorBlendAttachment[i].SrcColorBlendFactor = s.ColorBlendAttachments[i].SrcColorBlendFactor
-		colorBlendAttachment[i].DstColorBlendFactor = s.ColorBlendAttachments[i].DstColorBlendFactor
-		colorBlendAttachment[i].ColorBlendOp = s.ColorBlendAttachments[i].ColorBlendOp
-		colorBlendAttachment[i].SrcAlphaBlendFactor = s.ColorBlendAttachments[i].SrcAlphaBlendFactor
-		colorBlendAttachment[i].DstAlphaBlendFactor = s.ColorBlendAttachments[i].DstAlphaBlendFactor
-		colorBlendAttachment[i].AlphaBlendOp = s.ColorBlendAttachments[i].AlphaBlendOp
-		writeMask := s.ColorBlendAttachments[i].ColorWriteMask
-		colorBlendAttachment[i].ColorWriteMask = vk.ColorComponentFlags(writeMask)
-	}
-	colorBlendAttachmentCount := len(colorBlendAttachment)
-	colorBlending := vk.PipelineColorBlendStateCreateInfo{
-		SType:           vulkan_const.StructureTypePipelineColorBlendStateCreateInfo,
-		Flags:           0, // PipelineColorBlendStateCreateFlags
-		LogicOpEnable:   s.ColorBlend.LogicOpEnable,
-		LogicOp:         s.ColorBlend.LogicOp,
-		AttachmentCount: uint32(colorBlendAttachmentCount),
-		BlendConstants:  s.ColorBlend.BlendConstants,
-	}
-	if colorBlendAttachmentCount > 0 {
-		colorBlending.PAttachments = &colorBlendAttachment[0]
-	}
-	pipelineInfo := vk.GraphicsPipelineCreateInfo{
-		SType:               vulkan_const.StructureTypeGraphicsPipelineCreateInfo,
-		Flags:               s.GraphicsPipeline.PipelineCreateFlags,
-		StageCount:          uint32(len(stages)),
-		PStages:             &stages[0],
-		PVertexInputState:   &vertexInputInfo,
-		PInputAssemblyState: &inputAssembly,
-		PViewportState:      &viewportState,
-		PRasterizationState: &rasterizer,
-		PMultisampleState:   &multisampling,
-		PColorBlendState:    &colorBlending,
-		PDynamicState:       &dynamicState,
-		Layout:              vk.PipelineLayout(shader.RenderId.pipelineLayout.handle),
-		RenderPass:          renderPass.Handle,
-		BasePipelineHandle:  vk.Pipeline(vk.NullHandle),
-		Subpass:             s.GraphicsPipeline.Subpass,
-	}
-	hasDepth := false
-	for i := 0; i < len(renderPass.construction.SubpassDescriptions) && !hasDepth; i++ {
-		hasDepth = len(renderPass.construction.SubpassDescriptions[i].DepthStencilAttachment) > 0
-	}
-	var depthStencil vk.PipelineDepthStencilStateCreateInfo
-	if hasDepth {
-		depthStencil = vk.PipelineDepthStencilStateCreateInfo{
-			SType:                 vulkan_const.StructureTypePipelineDepthStencilStateCreateInfo,
-			Flags:                 0, // PipelineDepthStencilStateCreateFlags
-			DepthTestEnable:       s.DepthStencil.DepthTestEnable,
-			DepthCompareOp:        s.DepthStencil.DepthCompareOp,
-			DepthBoundsTestEnable: s.DepthStencil.DepthBoundsTestEnable,
-			StencilTestEnable:     s.DepthStencil.StencilTestEnable,
-			MinDepthBounds:        s.DepthStencil.MinDepthBounds,
-			MaxDepthBounds:        s.DepthStencil.MaxDepthBounds,
-			DepthWriteEnable:      s.DepthStencil.DepthWriteEnable,
-			Front:                 s.DepthStencil.Front,
-			Back:                  s.DepthStencil.Back,
-		}
-		pipelineInfo.PDepthStencilState = &depthStencil
-	}
-	tess := vk.PipelineTessellationStateCreateInfo{}
-	if len(shader.data.TessellationControl) > 0 ||
-		len(shader.data.TessellationEvaluation) > 0 {
-		tess.SType = vulkan_const.StructureTypePipelineTessellationStateCreateInfo
-		tess.Flags = 0 // PipelineTessellationStateCreateFlags
-		tess.PatchControlPoints = s.Tessellation.PatchControlPoints
-		pipelineInfo.PTessellationState = &tess
-	}
-	success := true
-	pipelines := [1]vk.Pipeline{}
-	if vk.CreateGraphicsPipelines(vk.Device(device.LogicalDevice.handle), vk.PipelineCache(vk.NullHandle), 1, &pipelineInfo, nil, &pipelines[0]) != vulkan_const.Success {
-		success = false
-		slog.Error("Failed to create graphics pipeline")
-	} else {
-		device.LogicalDevice.dbg.track(unsafe.Pointer(pipelines[0]))
-	}
-	shader.RenderId.graphicsPipeline.handle = unsafe.Pointer(pipelines[0])
-	return success
+	return mask
 }

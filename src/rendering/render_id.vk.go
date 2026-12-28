@@ -1,50 +1,21 @@
 /******************************************************************************/
 /* render_id.vk.go                                                            */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
+	"kaijuengine.com/rendering/gpu_types"
 	vk "kaijuengine.com/rendering/vulkan"
 	"kaijuengine.com/rendering/vulkan_const"
 )
 
 type DescriptorSetLayoutStructureType struct {
-	Type           vulkan_const.DescriptorType
-	Flags          vulkan_const.ShaderStageFlagBits
-	Count, Binding uint32
+	Type                vulkan_const.DescriptorType
+	Flags               vulkan_const.ShaderStageFlagBits
+	Count, Binding, Set uint32
 }
 
 type DescriptorSetLayoutStructure struct {
@@ -64,49 +35,61 @@ func NewShaderDriverData() ShaderDriverData {
 type ShaderId struct {
 	instanceCount       int
 	currentUBSizes      [maxFramesInFlight]uint64
-	graphicsPipeline    GPUPipeline
-	computePipeline     GPUPipeline
-	pipelineLayout      GPUPipelineLayout
-	descriptorSetLayout GPUDescriptorSetLayout
-	vertModule          GPUShaderModule
-	fragModule          GPUShaderModule
-	geomModule          GPUShaderModule
-	tescModule          GPUShaderModule
-	teseModule          GPUShaderModule
-	compModule          GPUShaderModule
+	graphicsPipeline    gpu_types.Pipeline
+	staticPipeline      gpu_types.Pipeline
+	pagedPipeline       gpu_types.Pipeline
+	pagedShadowPipeline gpu_types.Pipeline
+	pagedLayout         gpu_types.PipelineLayout
+	pagedSetLayout      gpu_types.DescriptorSetLayout
+	computePipeline     gpu_types.Pipeline
+	pipelineLayout      gpu_types.PipelineLayout
+	descriptorSetLayout gpu_types.DescriptorSetLayout
+	vertModule          gpu_types.ShaderModule
+	fragModule          gpu_types.ShaderModule
+	geomModule          gpu_types.ShaderModule
+	tescModule          gpu_types.ShaderModule
+	teseModule          gpu_types.ShaderModule
+	compModule          gpu_types.ShaderModule
 }
 
 func (s ShaderId) IsValid() bool { return s.graphicsPipeline.IsValid() }
 
 type TextureId struct {
-	Image      GPUImage
-	Memory     GPUDeviceMemory
-	View       GPUImageView
-	Sampler    GPUSampler
-	Format     GPUFormat
+	native     backendResource
+	Image      gpu_types.Image
+	Memory     gpu_types.DeviceMemory
+	View       gpu_types.ImageView
+	Sampler    gpu_types.Sampler
+	Format     gpu_types.Format
 	MipLevels  uint32
-	Layout     GPUImageLayout
-	Access     GPUAccessFlags
-	Samples    GPUSampleCountFlags
+	Layout     gpu_types.ImageLayout
+	Access     gpu_types.AccessFlags
+	Samples    gpu_types.SampleCountFlags
 	Width      int
 	Height     int
 	LayerCount int
 }
 
-func (t TextureId) IsValid() bool { return t.Image.IsValid() }
+func (t TextureId) IsValid() bool { return t.native != nil || t.Image.IsValid() }
 
 type MeshId struct {
+	native             backendResource
+	shadow             shadowLayout
 	vertexCount        uint32
 	indexCount         uint32
-	vertexBuffer       GPUBuffer
-	vertexBufferMemory GPUDeviceMemory
-	indexBuffer        GPUBuffer
-	indexBufferMemory  GPUDeviceMemory
+	vertexBuffer       gpu_types.Buffer
+	vertexBufferMemory gpu_types.DeviceMemory
+	indexBuffer        gpu_types.Buffer
+	indexBufferMemory  gpu_types.DeviceMemory
 }
 
 func (m MeshId) IsValid() bool {
-	return m.vertexBuffer.IsValid() && m.indexBuffer.IsValid()
+	return m.native != nil || m.vertexBuffer.IsValid() && m.indexBuffer.IsValid()
 }
+
+func (m MeshId) VertexCount() uint32 { return m.vertexCount }
+
+func (m MeshId) IndexCount() uint32 { return m.indexCount }
 
 func (d *ShaderDriverData) setup(sd *ShaderDataCompiled) {
 	d.Stride = sd.Stride()

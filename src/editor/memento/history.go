@@ -1,65 +1,43 @@
 /******************************************************************************/
 /* history.go                                                                 */
 /******************************************************************************/
-/*                           This file is part of:                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com                           */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package memento
 
 import (
+	"reflect"
+
 	"kaijuengine.com/klib"
 	"kaijuengine.com/platform/profiler/tracing"
-	"reflect"
 )
 
 type History struct {
+	revision         uint64
 	undoStack        []Memento
 	transaction      *HistoryTransaction
 	position         int
 	limit            int
 	savedPosition    int
 	transactionDepth int
-	lockAdditions    bool
+	lockAdditions    int
 }
+
+// Revision changes on committed edits, undo, redo and save points. Unlike
+// position it also distinguishes edits at the history limit or on a new branch.
+func (h *History) Revision() uint64 { return h.revision }
 
 // Initialize sets the max number of undo entries that the history will retain.
 func (h *History) Initialize(limit int) { h.limit = limit }
 
 // LockAdditions prevents new mementos from being added to the history.
-func (h *History) LockAdditions() { h.lockAdditions = true }
+func (h *History) LockAdditions() { h.lockAdditions++ }
 
 // UnlockAdditions re-enables adding new mementos after a lock.
-func (h *History) UnlockAdditions() { h.lockAdditions = false }
+func (h *History) UnlockAdditions() { h.lockAdditions-- }
+
+func (h *History) AreAdditionsLocked() bool { return h.lockAdditions > 0 }
 
 // IsInTransaction reports whether a history transaction is currently active.
 func (h *History) IsInTransaction() bool { return h.transaction != nil }
@@ -84,30 +62,56 @@ func (h *History) BeginTransaction() {
 // CommitTransaction finalizes the current transaction, adding all queued
 // mementos to the history as a single atomic operation.
 func (h *History) CommitTransaction() {
+	if h.transaction == nil {
+		return
+	}
 	h.transactionDepth--
 	if h.transactionDepth == 0 {
 		if h.transaction != nil {
 			t := h.transaction
 			h.transaction = nil
-			h.Add(t)
+			if len(t.stack) > 0 {
+				h.Add(t)
+			}
 		}
 	}
 }
 
 // CancelTransaction aborts the current transaction, discarding any queued
 // mementos.
-func (h *History) CancelTransaction() { h.transaction = nil }
+func (h *History) CancelTransaction() {
+	h.transaction = nil
+	h.transactionDepth = 0
+}
+
+// RollbackTransaction reverses all nested changes before releasing their resources.
+func (h *History) RollbackTransaction() {
+	t := h.transaction
+	if t == nil {
+		return
+	}
+	h.CancelTransaction()
+	h.LockAdditions()
+	defer h.UnlockAdditions()
+	t.Undo()
+	t.Delete()
+}
 
 // Add inserts a new memento into the history. If a transaction is active, the
 // memento is queued instead of being added immediately.
 func (h *History) Add(m Memento) {
 	defer tracing.NewRegion("History.Add").End()
+	if h.AreAdditionsLocked() {
+		return
+	}
 	if h.IsInTransaction() {
 		h.transaction.stack = append(h.transaction.stack, m)
 		return
 	}
-	if h.lockAdditions {
-		return
+
+	h.revision++
+	if h.savedPosition > h.position {
+		h.savedPosition = -1
 	}
 	for i := len(h.undoStack) - 1; i >= h.position; i-- {
 		h.undoStack[i].Delete()
@@ -117,6 +121,9 @@ func (h *History) Add(m Memento) {
 	h.position++
 	if h.position > h.limit {
 		h.position = h.limit
+		if h.savedPosition >= 0 {
+			h.savedPosition--
+		}
 		h.undoStack[0].Exit()
 		h.undoStack = h.undoStack[1:]
 	}
@@ -136,18 +143,23 @@ func (h *History) Last() (Memento, bool) {
 // strokes) into a single undo step.
 func (h *History) AddOrReplaceLast(m Memento) {
 	defer tracing.NewRegion("History.AddOrReplaceLast").End()
+	if h.AreAdditionsLocked() {
+		return
+	}
 	if h.IsInTransaction() {
 		h.transaction.stack = append(h.transaction.stack, m)
 		return
 	}
-	if h.lockAdditions {
-		return
-	}
+
 	if h.position > 0 {
 		lastIdx := h.position - 1
 		last := h.undoStack[lastIdx]
 		if reflect.TypeOf(last) == reflect.TypeOf(m) {
 			last.Delete()
+			if h.savedPosition == h.position {
+				h.savedPosition = -1
+			}
+			h.revision++
 			h.undoStack[lastIdx] = m
 			return
 		}
@@ -163,6 +175,7 @@ func (h *History) Undo() {
 	if h.position == 0 {
 		return
 	}
+	h.revision++
 	h.position--
 	m := h.undoStack[h.position]
 	m.Undo()
@@ -177,6 +190,7 @@ func (h *History) Redo() {
 		return
 	}
 	m := h.undoStack[h.position]
+	h.revision++
 	m.Redo()
 	h.position++
 }
@@ -190,11 +204,16 @@ func (h *History) Clear() {
 		h.undoStack[i].Exit()
 	}
 	h.undoStack = klib.RemakeSlice(h.undoStack)
+	h.revision++
 	h.position = 0
+	h.savedPosition = 0
 }
 
 // SetSavePosition records the current position as the saved state.
-func (h *History) SetSavePosition() { h.savedPosition = h.position }
+func (h *History) SetSavePosition() {
+	h.revision++
+	h.savedPosition = h.position
+}
 
 // HasPendingChanges reports whether the history has changes since the last
 // saved position.

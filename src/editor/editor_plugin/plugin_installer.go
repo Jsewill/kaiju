@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* plugin_installer.go                                                        */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package editor_plugin
@@ -43,10 +13,16 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/mod/module"
 	"kaijuengine.com/platform/filesystem"
 )
 
 func AddGitPluginToStorage(modulePath string) error {
+	path, ref, hasRef := strings.Cut(modulePath, "@")
+	if !strings.Contains(path, "/") || module.CheckImportPath(path) != nil ||
+		strings.HasPrefix(path, "-") || hasRef && (ref == "" || strings.ContainsAny(ref, "@\\: \t\r\n")) {
+		return fmt.Errorf("invalid plugin module %q", modulePath)
+	}
 	plugFolder, err := PluginsFolder()
 	if err != nil {
 		return err
@@ -60,8 +36,7 @@ func AddGitPluginToStorage(modulePath string) error {
 		return nil
 	}
 
-	module := extractModule(modulePath)
-	author, packageName := extractAuthorAndPackage(module)
+	author, packageName := extractAuthorAndPackage(path)
 
 	folderPath := filepath.Join(plugFolder, buildFolderName(modulePath))
 
@@ -69,7 +44,7 @@ func AddGitPluginToStorage(modulePath string) error {
 		return err
 	}
 
-	cfg := buildPluginConfig(modulePath, module, author, packageName)
+	cfg := buildPluginConfig(modulePath, path, author, packageName)
 
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -156,6 +131,9 @@ func loadPluginConfig(basePath, dirName string) (PluginConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return PluginConfig{}, err
 	}
+	if !cfg.native() {
+		return PluginConfig{}, fmt.Errorf("not a native plugin")
+	}
 
 	return cfg, nil
 }
@@ -173,10 +151,6 @@ func gitPluginAlreadyStored(modulePath string) (bool, error) {
 	}
 
 	return false, nil
-}
-
-func extractModule(modulePath string) string {
-	return strings.Split(modulePath, "@")[0]
 }
 
 // For a module path like "github.com/author/package@ref", this returns "author" and "package"
@@ -220,7 +194,6 @@ func parseGitURL(gitURL string) (modulePath, ref string) {
 	clean = strings.TrimPrefix(clean, "http://")
 	clean = strings.TrimPrefix(clean, "git://")
 
-	clean = strings.TrimSuffix(clean, ".git")
 	clean = strings.TrimSuffix(clean, "/")
 
 	ref = "latest"
@@ -234,16 +207,15 @@ func parseGitURL(gitURL string) (modulePath, ref string) {
 		}
 	}
 
-	modulePath = clean
+	modulePath = strings.TrimSuffix(clean, ".git")
 	return
 }
 
 func AddPluginFromGit(gitURL string) (string, error) {
 	modulePath, ref := parseGitURL(gitURL)
 
-	if strings.Contains(modulePath, "github.com/KaijuEngine/kaiju") {
-		modulePath = "kaijuengine.com"
-		ref = ""
+	if strings.EqualFold(modulePath, "github.com/KaijuEngine/kaiju") {
+		return "", fmt.Errorf("the engine repository is not an editor plugin")
 	}
 
 	fullModuleRef := modulePath

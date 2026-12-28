@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* pod_encoder.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package pod
@@ -39,11 +9,12 @@ package pod
 import (
 	"fmt"
 	"io"
-	"kaijuengine.com/klib"
 	"math"
 	"reflect"
 	"slices"
 	"strings"
+
+	"kaijuengine.com/klib"
 )
 
 type Encoder struct {
@@ -124,6 +95,24 @@ func (e Encoder) encodeTypeId(val reflect.Value, typeLookup []string) error {
 	return klib.BinaryWrite(e.w, kindType)
 }
 
+// Interfaces normally carry runtime state and are omitted. A dynamic field
+// opts into a registered concrete wire type, including named fixed arrays
+// (e.g. Color and Vec4 must remain distinguishable after decoding).
+func encodeField(sf reflect.StructField, f reflect.Value) bool {
+	if !sf.IsExported() {
+		return false
+	}
+	switch f.Kind() {
+	case reflect.Interface:
+		return sf.Tag.Get("pod") == "dynamic" && !f.IsNil()
+	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		return false
+	case reflect.Array, reflect.Slice, reflect.Map:
+		return f.Len() != 0
+	}
+	return true
+}
+
 func (e Encoder) encodeFields(val reflect.Value, typeLookup, fieldLookup []string) error {
 	fieldCount := uint8(0)
 	// Detect a generated structure
@@ -168,44 +157,43 @@ func (e Encoder) encodeFields(val reflect.Value, typeLookup, fieldLookup []strin
 		if count > maxFields {
 			return fmt.Errorf("pod encoding only supports up to %d fields per-struct, '%s' has %d", maxFields, qualifiedName(t), count)
 		}
-		fieldCount = uint8(count)
-		for i := range int(fieldCount) {
-			f := val.Field(i)
-			switch f.Kind() {
-			case reflect.Pointer, reflect.Interface, reflect.Chan,
-				reflect.Func, reflect.UnsafePointer:
-				fieldCount--
-			case reflect.Array, reflect.Slice, reflect.Map:
-				// We don't encode empty arrays, slices, or maps
-				if f.Len() == 0 {
-					fieldCount--
-				}
+		for i := range count {
+			if encodeField(t.Field(i), val.Field(i)) {
+				fieldCount++
 			}
 		}
 		if err := klib.BinaryWrite(e.w, fieldCount); err != nil {
 			return err
 		}
 		for i := range count {
+			sf := t.Field(i)
 			f := val.Field(i)
-			switch f.Kind() {
-			case reflect.Pointer, reflect.Interface, reflect.Chan,
-				reflect.Func, reflect.UnsafePointer:
+			if !encodeField(sf, f) {
 				continue
-			case reflect.Array, reflect.Slice, reflect.Map:
-				// We don't encode empty arrays, slices, or maps
-				if f.Len() == 0 {
-					continue
-				}
 			}
 			// First, encode the field lookup id
-			fidx := slices.Index(fieldLookup, t.Field(i).Name)
+			fidx := slices.Index(fieldLookup, sf.Name)
 			if fidx < 0 {
-				return fmt.Errorf("field '%s' not found in field lookup", t.Field(i).Name)
+				return fmt.Errorf("field '%s' not found in field lookup", sf.Name)
 			}
 			if err := klib.BinaryWrite(e.w, uint16(fidx)); err != nil {
 				return err
 			}
 			// Then encode the field value
+			if f.Kind() == reflect.Interface {
+				v := f.Elem()
+				idx := slices.Index(typeLookup, qualifiedName(v.Type()))
+				if idx < 0 {
+					return fmt.Errorf("unregistered POD field %s (%s)", sf.Name, v.Type())
+				}
+				if err := klib.BinaryWrite(e.w, uint8(idx)); err != nil {
+					return err
+				}
+				if err := e.encodeFields(v, typeLookup, fieldLookup); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := e.encodeValue(f, typeLookup, fieldLookup); err != nil {
 				return err
 			}
@@ -213,7 +201,9 @@ func (e Encoder) encodeFields(val reflect.Value, typeLookup, fieldLookup []strin
 	default:
 		switch val.Kind() {
 		case reflect.Int:
-			val = reflect.ValueOf(int32(val.Interface().(int)))
+			val = reflect.ValueOf(int32(val.Int()))
+		case reflect.Uint:
+			val = reflect.ValueOf(uint32(val.Uint()))
 		case reflect.String:
 			return klib.BinaryWriteString(e.w, val.String())
 		}
@@ -280,7 +270,11 @@ func collectQualifiedNames(src reflect.Value, set map[string]struct{}) {
 			if f.PkgPath != "" {
 				continue
 			}
-			collectQualifiedNames(src.Field(i), set)
+			v := src.Field(i)
+			if v.Kind() == reflect.Interface && encodeField(f, v) {
+				set[qualifiedName(v.Elem().Type())] = struct{}{}
+			}
+			collectQualifiedNames(v, set)
 		}
 	default:
 		qn := qualifiedName(src.Type())
@@ -356,6 +350,10 @@ func qualifiedName(t reflect.Type) string {
 		}
 		return name
 	} else {
+		// Existing mesh and stage archives identify geometry by these wire names.
+		if path == "kaijuengine.com/engine/geometry" {
+			return "graviton." + t.Name()
+		}
 		p := strings.Split(path, "/")
 		return p[len(p)-1] + "." + t.Name()
 	}

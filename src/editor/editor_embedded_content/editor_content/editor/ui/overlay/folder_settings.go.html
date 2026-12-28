@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html data-kaiju-trim-indent>
+<head>
+	<link rel="stylesheet" href="kaiju:theme" />
+	<link rel="stylesheet" href="editor/ui/base.css" />
+	<link rel="stylesheet" href="editor/ui/overlay/modal.css" />
+	<style>
+		body { z-index: 100; }
+		#dialog { width: 460px; height: 406px; }
+		.path, .chip { display: flex; align-items: center; gap: 4px; }
+		.path, .help, #tags, #saveError { width: 100%; }
+		.modalHeader { height: 49px; }
+		.heading, .pathName, .options button, .scope { flex: 1; min-width: 0; }
+		.path { color: var(--subtle); margin-top: 2px; font-weight: normal; font-size: 12px; }
+		.path .icon { color: var(--hot); }
+		.pathName, .chip span, #saveError { user-select: text; }
+		.pathName, .chip span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+		.modalFields { flex: 1; min-height: 0; }
+		.help, .scope { color: var(--subtle); }
+		.help { margin: 4px 0 6px; }
+		.options { gap: 2px; }
+		.options button.selected { background-color: var(--selected); border-color: var(--red); color: white; }
+		#tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+		.chip {
+			max-width: 100%; height: var(--row); padding-left: 6px; border-radius: var(--radius);
+			background-color: var(--header); border: 1px solid var(--line);
+		}
+		.chip span { min-width: 0; }
+		.chip button.icon { width: 18px; height: 18px; font-size: 13px; }
+		#saveError { padding: 4px 12px; color: var(--hot); }
+	</style>
+</head>
+<body>
+	<div class="backdrop"></div>
+	<div id="dialog" class="modal">
+		<div class="edPanelTitle modalHeader">
+			<div class="heading">
+				<div class="modalTitle">Folder settings</div>
+				<div class="path"><span class="icon">&#xE2C8;</span><span class="pathName">{{.Path}}</span></div>
+			</div>
+			<button class="icon" onclick="cancel" title="Close">&#xE5CD;</button>
+		</div>
+		<div class="modalFields">
+			<div class="propertyHeading">Texture filter</div>
+			<div id="filterOptions" class="propertyRow options">
+				<button data-filter="" data-help="Use the parent folder’s filter or the engine default." onclick="selectFilter">Inherit</button>
+				<button data-filter="Linear" data-help="Blend neighboring pixels for smoother textures." onclick="selectFilter">Linear</button>
+				<button data-filter="Nearest" data-help="Keep pixel edges sharp for pixel art." onclick="selectFilter">Nearest</button>
+			</div>
+			<div id="filterHelp" class="help">Use the parent folder’s filter or the engine default.</div>
+			<div class="propertyHeading">Virtualized Geometry</div>
+			<div id="geometryOptions" class="propertyRow options">
+				<button data-geometry="" data-help="Use the parent folder’s setting or the project default." onclick="selectGeometry">Inherit</button>
+				<button data-geometry="Enabled" data-help="Enable supported meshes of any size. Asset overrides take priority." onclick="selectGeometry">Enabled</button>
+				<button data-geometry="Disabled" data-help="Use original geometry unless a subfolder or asset overrides this." onclick="selectGeometry">Disabled</button>
+			</div>
+			<div id="geometryHelp" class="help">Use the parent folder’s setting or the project default.</div>
+			<div class="propertyRow">
+				<input id="alwaysPackage" type="checkbox" onchange="togglePackage" />
+				<label for="alwaysPackage">Always package this folder and its subfolders</label>
+			</div>
+			<div class="propertyHeading">Default tags</div>
+			<div class="propertyRow">
+				<input id="tagInput" type="text" placeholder="Enter a tag" onsubmit="addTag" />
+				<button id="addTag" onclick="addTag">Add</button>
+			</div>
+			<div id="tags">
+				<div class="chip" id="tagTemplate"><span>Tag</span><button class="icon" title="Remove tag" onclick="removeTag">&#xE5CD;</button></div>
+			</div>
+		</div>
+		<div id="saveError">Couldn’t save settings. Check the folder and try again.</div>
+		<div class="modalFooter">
+			<span class="scope">Applies to subfolders</span>
+			<button id="cancel" onclick="cancel">Cancel</button>
+			<button id="save" class="primary" onclick="save">Save changes</button>
+		</div>
+	</div>
+</body>
+</html>

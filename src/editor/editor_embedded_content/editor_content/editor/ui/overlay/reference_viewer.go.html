@@ -1,61 +1,38 @@
 <!DOCTYPE html>
-<html>
-	<head>
-		<style>
-			body { z-index: 97; }
-			.overlay {
-				position: absolute;
-				width: 50%;
-				height: 50%;
-				left: 50%;
-				top: 50%;
-				transform: translate(-50% -50%);
-				color: white;
-				background-color: #121212;
-				border: 5px solid #575757;
-				border-radius: 5px;
-			}
-			input {
-				width: 100%;
-				height: 2em;
-			}
-			.entry {
-				width: 100%;
-				background-color: #121212;
-			}
-			#entryList {
-				margin-top: 5px;
-				width: 100%;
-				height: calc(100% - 20px);
-				background-color: #121212;
-				overflow-y: scroll;
-			}
-			.entry:hover {
-				background-color: #575757;
-			}
-			.entryChild {
-				margin-left: 1em;
-			}
-			.title {
-				font-size: 1.2em;
-				text-align: center;
-			}
-			.note {
-				font-size: 0.7em;
-				text-align: center;
-				color: #AAA;
-			}
-		</style>
-	</head>
-	<body>
-		<div class="overlay" onmiss="clickMiss">
-			<div id="entryList">
-				<div class="title">References</div>
-				<div class="note">Searching...</div>
-				<div id="entryTemplate" class="entry">
-					<span>Name... (source)</span>
+<html data-kaiju-trim-indent>
+<head>
+	<link rel="stylesheet" href="kaiju:theme" />
+	<link rel="stylesheet" href="editor/ui/base.css" />
+	<link rel="stylesheet" href="editor/ui/overlay/modal.css" />
+	<link rel="stylesheet" href="editor/ui/overlay/picker.css" />
+	<style>
+		body { z-index: 97; }
+		.modal { width: 600px; height: 380px; }
+		.entry { width: 100%; }
+		.entryChild { width: calc(100% - 14px); margin-left: 14px; border-left: 1px solid var(--edge); }
+		.pickerRow { min-height: var(--row); padding: 3px 6px; }
+		.name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+		.pickerMeta { max-width: 50%; overflow-wrap: anywhere; text-align: right; }
+		#entryTemplate { display: none; }
+		#status, .pickerMeta, .name { user-select: text; }
+	</style>
+</head>
+<body>
+	<div class="backdrop"></div>
+	<div class="modal" onmiss="clickMiss">
+		<div class="edPanelTitle modalHeader">
+			<div class="modalTitle">References</div>
+			<button class="icon modalClose" title="Close" onclick="clickMiss">&#xE5CD;</button>
+		</div>
+		<div id="entryList" class="pickerList">
+			<div id="status" class="pickerMessage">Searching for references...</div>
+			<div id="entryTemplate" class="entry">
+				<div class="pickerRow">
+					<span class="name">Name</span>
+					<span class="pickerMeta">Source</span>
 				</div>
 			</div>
 		</div>
-	</body>
+	</div>
+</body>
 </html>

@@ -3,42 +3,15 @@
 /******************************************************************************/
 /* vulkan.apple.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
+	"os"
+
+	"kaijuengine.com/rendering/gpu_types"
 	vk "kaijuengine.com/rendering/vulkan"
 	"kaijuengine.com/rendering/vulkan_const"
 )
@@ -49,17 +22,26 @@ const vkGeometryShaderValid = vulkan_const.False
 const vkInstanceFlags = 1
 const compositeAlpha = vulkan_const.CompositeAlphaInheritBit
 
-func preTransform(_ GPUSwapChainSupportDetails) vk.SurfaceTransformFlags {
+func preTransform(_ gpu_types.SwapChainSupportDetails) vk.SurfaceTransformFlags {
 	return vk.SurfaceTransformFlags(vulkan_const.SurfaceTransformIdentityBit)
 }
 
-func vkColorSpace(_ GPUSurfaceFormat) vulkan_const.ColorSpace {
+func vkColorSpace(_ gpu_types.SurfaceFormat) vulkan_const.ColorSpace {
 	return vulkan_const.ColorSpaceSrgbNonlinear
 }
 
 func vkInstanceExtensions() []string {
-	// VK_KHR_portability_enumeration is enabled via VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR flag (vkInstanceFlags = 1)
-	// Don't request it as an extension, just use the flag
+	// The portability-enumeration flag (vkInstanceFlags = 1) alone is tolerated by
+	// MoltenVK reached directly (the default path). But when routing through the
+	// real Vulkan loader so validation layers can be injected (opt-in via
+	// KAIJU_VULKAN_USE_LOADER), the loader hides the
+	// MoltenVK portability ICD unless VK_KHR_portability_enumeration is actually
+	// enabled — otherwise vkCreateInstance returns VK_ERROR_INCOMPATIBLE_DRIVER
+	// (-9). Only request it in that opt-in mode so the default/release path is
+	// unchanged.
+	if os.Getenv("KAIJU_VULKAN_USE_LOADER") != "" {
+		return []string{"VK_KHR_portability_enumeration\x00"}
+	}
 	return []string{}
 }
 

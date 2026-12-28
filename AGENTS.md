@@ -2,13 +2,157 @@
 
 This file provides essential information for AI agents working with the Kaiju Engine codebase.
 
+## Mandatory authoring requirements
+
+For game content and gameplay tasks, a working render or build alone is
+incomplete. These requirements also apply to generated and imported assets.
+
+- Every project material must open in Material Studio with its editable
+  graph. Keep exposed controls and instance responses. Inspect imported
+  materials before using them. Convert native materials and verify their
+  replacements in Stage.
+- Keep persistent scenery individually editable in Stage. Attach object
+  behavior as inspectable components and expose designer tuning values.
+  Use typed entity links and Stage references for shared controllers.
+  Declare required target components on Stage references where applicable.
+- Obtain explicit user approval before making an exception. Explain the
+  missing capability, affected assets and editing consequences first.
+  Preserve unrelated user work and report pre-existing issues separately.
+
+### Required completion evidence
+
+1. Run `kaiju validate --project DIR` before work on an existing game and
+   again after the final save. It returns JSON and exits nonzero on failure.
+   In the editor use **File → Validate authoring** or inspect
+   `project.validate` via MCP for the live Stage. Recheck saved content
+   from disk. Fix new issues and any failures in the requested scope.
+2. Round-trip a representative asset of each changed kind. Open it in its
+   authoring tool, edit a meaningful value, save, reopen and confirm the
+   edit survived. Restore the intended value, save and reopen again. Use
+   an isolated copy if needed. For components, verify the inspector edit
+   affects Play. Compare editor and game captures for scene changes.
+3. Report the validation result, editable/total material counts, affected
+   paths, round-trip evidence, Play checks and any approved exceptions.
+   An automated source serialization check cannot prove that an artist can
+   tune an object or that all runtime behavior has a component. Inspect
+   those explicitly. If a required check fails or cannot run, say what
+   remains unverified. Do not claim full completion with unresolved
+   in-scope failures or unapproved exceptions.
+
+## Keep gameplay in the game project
+
+Keep the engine, editor, automation APIs and new project templates game-agnostic.
+Implement mechanics, rules, roles and control schemes in the game project.
+The same applies to examples, benchmarks and playtests. Keep their behavior
+with the example or test that needs it.
+
+Before adding an engine feature, identify the general capability a project
+is missing. For example, the engine can expose a spatial query while the
+game decides what an entity can see and how it reacts. Avoid registering
+game-specific behaviors as built-in components, editor actions or MCP shortcuts.
+Derive controls and behavior from the project's design. Treat examples and
+presets as optional starting points.
+
+## Designer-editable gameplay components
+
+Treat behavior as part of the editable Stage. An artist should be able to
+select an object, discover what drives it and tune it without editing Go.
+
+- Use existing engine components where they fit. For custom movement,
+  rotation, interaction, animation or audio, attach project-defined Go
+  gameplay components to the entities they control.
+- Expose tuning values as exported fields with sensible defaults and
+  stable field keys. Keep runtime state private. Start from authored
+  transforms and respect inspector values when Play begins.
+- Use editor-authored paths, waypoints, animations and timelines where
+  supported. Use Stage references to connect entities and components.
+- Put shared coordination in controller components on named Stage
+  entities. Reserve `GameHost` for initialization and application-wide
+  services. Avoid update loops there that drive individual objects with
+  hardcoded values.
+
+Verify representative objects in the inspector. Change a tuning value,
+check its effect in Play and restore the intended value. Compare the
+editor viewport and running game for missing or clipped scenery. Report
+rendering or tooling limitations, and explain any missing editor capability
+before falling back to a code-only workaround.
+
+See [Gameplay components](docs/engine/gameplay_components.md) for field
+tags, lifecycle methods and editor discovery.
+
+## Start here for editor automation, headless Lua and MCP
+
+Author persistent scenery as individually editable Stage objects. When a
+project generates the layout in Go, [export the geometry and bind the loaded
+entities](docs/engine/automation.md#editable-generated-scenery). Measure with
+`stage.bounds` and review the layout with viewport and camera captures.
+
+For **full-screen camera effects** use Lighting → Camera. Inspect `render.camera_passes` and `render.settings`, then preview ordered `post.passes` with `render.configure`. Preserve existing passes and unrelated lighting. Capture `production` headlessly or `viewport` in Lighting. Check the camera pass catalog before considering custom shaders for lens distortion, grain or other whole-frame effects. For custom passes, use Material Studio preset `camera-effect` or `camera-echo`. Preview with `studio`, then save the graph when authorized. Bind its material ID as `asset` on a `cameraEffect` pass. Use `params.mix` for strength. Save Lighting separately.
+
+Use **Material Studio** first for surface shaders, including toon shading. Keep the editable graph, exposed controls and per-instance responses in the project. Inspect `material.current` or `material.open`, then `material.library` and `material.operations`. Try the [vertex-toon example](docs/examples/automation/vertex_toon.lua) for painted meshes. Validate, profile and capture `studio` on a game mesh. Save the material, check its ID, apply separately, save Stage and reopen. Report any missing operation before falling back to handwritten shader code.
+
+For stage, asset, UI or animation work, read [the automation skill](agent_skill/kaijuengine-automation/SKILL.md). For gameplay input and simulation see [the game testing skill](agent_skill/kaijuengine-aidriver/SKILL.md). Both are plain Markdown and work without installing a skill.
+
+With a Kaiju MCP connection, call `inspect` with `{"query":"session"}` first. Check `mode` and `capabilities`, search `help` for an operation, then use `execute` for Lua and `capture` for PNGs. Attach to see unsaved editor changes. Headless commands start from the saved project.
+
+From this checkout, build the editor as described under Integration testing below. On Windows, start with these commands from the repository root. Substitute the game directory containing `database/project.json`.
+
+```powershell
+.\kaijuengine.com.exe guide
+.\kaijuengine.com.exe help stage
+.\kaijuengine.com.exe inspect session --project C:\Games\Demo
+.\kaijuengine.com.exe inspect stage.summary --project C:\Games\Demo
+```
+
+See [Lua commands and API](docs/engine/automation.md), [MCP setup](docs/engine/automation_mcp.md) and [runnable examples](docs/examples/automation/). Capture a one-shot change with `run script.lua --project DIR --out preview.png` before it expires. Save, build and launch only when authorized. For new editor features, follow [Extend automation](docs/engine/automation.md#extend-automation) to expose shared operations and test the relevant sessions.
+
+Search `help stage.create.sound` or `help stage.create.reference` for binding schemas and examples. Attached action help includes required grants. Pin an empty Stage with `kaiju.viewport.camera{width=1280,height=720}`, inspect `viewport.camera_status` and capture `camera_preview` for the world view. Check cameras created in Go and HUDs in the game window. For [saved playtests](docs/engine/automation_mcp.md#run-a-saved-playtest), check `actions.can_run("editor.runPlaytest",{profile="default"})` and pending saves before launching `Playtest/default.lua`. Poll `actions.status` with the returned job ID.
+
 ## Project Overview
 
 Kaiju Engine is a 2D/3D game engine written in Go (Golang) backed by Vulkan. It features a custom-built math library, hierarchical entity system, and modular rendering architecture. The engine is cross-platform (Windows, Linux, Mac, Android).
 
 - **Module**: `kaijuengine.com`
-- **Go Version**: 1.25.0+
+- **Go Version**: 1.27.0+
 - **Build Tags**: `debug`, `editor`, platform-specific (`.windows.go`, `.darwin.go`, `.linux.go`, `.android.go`)
+
+## Native bindings
+
+Use the existing `platform/dynlib` and `golang.org/x/sys` bindings. Keep desktop builds free of CGO and third-party FFI libraries. Do not retain Go pointers in native code. Preserve the Linux pthread hooks and Darwin ABI assembly when exporting engine sources. Run the Vulkan driver tests with `KAIJU_TEST_VULKAN=1` after a toolchain upgrade.
+
+## Integration testing
+If you want to test visuals or non-unit testable behavior, you can use the integration testing framework. In the `src/integration_testing` folder is where integration tests should be placed. In the `init` function of your integration testing file, you should register your test launch function to the `tests` package map. Review `integration_testing_helpers.go` to see what functions are already available, and also put any generic testing functions into this file.
+
+You will need to build the executable from within the `src/` folder after creating your integration test by running `go build -tags="debug,editor,filedrop,rawsrc" -o ../ ./`. This will create a `kaijuengine.com.exe` in the project root folder. You can run your integration test by running the executable with the `integrationtest` argument like `kaijuengine.com.exe -integrationtest=screenshot`.
+
+Integration tests can also export videos for review by video-capable vision models. Use `startVideoRecording(host, videoRecordingOptions{OutputPath: "integration_test.mp4"})` from `src/integration_testing`, then call `rec.Stop()` before any `os.Exit` so the encoder can finalize the file. MP4 and WebM are supported; the format is inferred from `.mp4` or `.webm`, or can be set with `Format`. Video recording streams raw frames to external `ffmpeg`, found via `KAIJU_FFMPEG` first and then `PATH`, so make sure ffmpeg is installed when running video integration tests. The recorder captures after successfully rendered frames and fails if the swapchain/window size changes during recording.
+
+Below is an example of an integration test that takes a screenshot of a red sphere and outputs a png file you can review for accuracy.
+```go
+package integration_testing
+
+import (
+	"os"
+
+	"kaijuengine.com/engine"
+)
+
+// This test will generate a screenshot file in the working directory named
+// "integration_test.png". This image can be analyzed by external tools to
+// ensure it presents a red circle.
+
+func init() {
+	tests["screenshot"] = IntegrationTestScreenshot
+}
+
+func IntegrationTestScreenshot(host *engine.Host) {
+	createRedSphere(host)
+	host.RunAfterFrames(3, func() {
+		takeScreenshot(host)
+		os.Exit(0)
+	})
+}
+```
 
 ## Project Structure
 
@@ -23,7 +167,7 @@ kaiju/
 │   │   ├── host.go          # Central runtime mediator (Host)
 │   │   ├── entity.go        # Game entities with Transform
 │   │   ├── updater.go       # Update system for game loop
-│   │   └── physics_system.go # Physics integration
+│   │   └── physics_system.go # Box3D stage integration
 │   │
 │   ├── matrix/              # Custom math library (CRITICAL - see below)
 │   │   ├── vec2.go, vec3.go, vec4.go  # Vector types
@@ -122,7 +266,7 @@ mat.Scale(scale Vec3)
 // Vector operations
 vec.Add(otherVec3)
 vec.Subtract(otherVec3)
-vec.Multiply(scalar)
+vec.Scale(scalar)
 vec.Normal()
 vec.Cross(otherVec3)
 vec.Dot(otherVec3)
@@ -194,7 +338,9 @@ func getGame() bootstrap.GameInterface { return &Game{} }
 
 ## Complete Example: Creating an Entity with Drawing
 
-This is a distillation of `src/main.test.go`:
+This example and the complete UI example below replace `src/game.go` in a generated game. They use a loose `game_content` asset directory. Keep the generated project's content database setup when working with Stage or packaged game assets.
+
+From `src/`, run `go test -count=1 -run '^TestDocumentedSDKExamples$' ./editor/project/project_file_system` to build the starter project and documented Go packages against a freshly exported SDK. CI checks Go fences beginning with `package main`, `package example` or `package gameplay` in the listed guides. Add new guides to `documented_sdk_test.go`.
 
 ```go
 package main
@@ -206,7 +352,7 @@ import (
     "kaijuengine.com/matrix"
     "kaijuengine.com/registry/shader_data_registry"
     "kaijuengine.com/rendering"
-    "math"
+    "kaijuengine.com/rendering/textures"
     "reflect"
 )
 
@@ -243,7 +389,7 @@ func (g *Game) Launch(host *engine.Host) {
     if err != nil {
         panic("Material not found - check asset database path")
     }
-    tex, err := host.TextureCache().Texture(assets.TextureSquare, rendering.TextureFilterLinear)
+    tex, err := host.TextureCache().Texture(assets.TextureSquare, textures.TextureFilterLinear)
     if err != nil {
         panic("Texture not found - check asset database path")
     }
@@ -273,10 +419,10 @@ func (g *Game) Launch(host *engine.Host) {
 
 func (g *Game) update(deltaTime float64) {
     // Animate the ball using sin wave
-    x := math.Sin(g.host.Runtime())
+    x := matrix.Sin(matrix.Float(g.host.Runtime()))
     // SetPosition automatically updates the world matrix
     // The drawing automatically follows because it uses &g.ball.Transform
-    g.ball.Transform.SetPosition(matrix.NewVec3(matrix.Float(x), 0, -3))
+    g.ball.Transform.SetPosition(matrix.NewVec3(x, 0, -3))
 }
 
 func getGame() bootstrap.GameInterface { return &Game{} }
@@ -288,6 +434,17 @@ func getGame() bootstrap.GameInterface { return &Game{} }
 2. **Transform Attachment**: `Transform: &g.ball.Transform` - this is the critical link that makes the drawing follow the entity
 3. **Automatic Updates**: When you call `entity.Transform.SetPosition()`, the world matrix is marked dirty and automatically updated before rendering
 4. **Cleanup**: Always clean up ShaderData in `OnDestroy` to prevent memory leaks
+
+## Gameplay input
+
+Use [input actions](docs/engine/automation.md#input-actions) for configurable
+keyboard and controller bindings. New projects embed an empty action map.
+Inspect the project's bindings before choosing action names. Add actions in
+**Settings → Input actions**, save and rebuild. Older games can install a map
+explicitly. Gameplay callbacks read `host.Input.Pressed(name)`, `Held`, `Released`,
+`Repeated` or `Value(name)` after the host samples the map. When handling
+raw keyboard events use `KeyPresses()` for taps and `KeyHeld()` for movement.
+Use `input.current` on the authoring side and `game.actions` in the driver.
 
 ## Host System (`src/engine/host.go`)
 
@@ -443,6 +600,10 @@ Transforms use a dirty flag system for efficient updates:
 2. Dirty transforms are added to a WorkGroup for parallel processing
 3. Matrices are updated once before rendering
 4. Children are automatically marked dirty when parent changes
+5. A transform can defer its children's changes (`DeferChildMoves`, which UI
+   scroll nodes use so a scroll costs the same however much it scrolls). The
+   descendants of its children are then not marked: they recompute their
+   world matrices when read, and `IsDirty` does not report those changes
 
 ## Rendering System (`src/rendering/`)
 
@@ -485,7 +646,8 @@ GPUApplication
 
 ```go
 // 1. Get mesh from cache
-mesh := host.MeshCache().Mesh("path/to/mesh.obj") // Or a UUID key
+mesh, ok := host.MeshCache().FindMesh(meshKey)
+if !ok { return }
 
 // 2. Get material
 mat, _ := host.MaterialCache().Material(assets.MaterialDefinitionBasic)
@@ -513,13 +675,15 @@ The engine provides utility functions for common shapes (in src/rendering/mesh.g
 
 ```go
 rendering.NewMeshSphere(cache, radius, widthSegments, heightSegments)
-rendering.NewMeshCube(cache, size)
-rendering.NewMeshPlane(cache, width, depth)
+rendering.NewMeshCube(cache)
+rendering.NewMeshPlane(cache) // Scale the entity to change dimensions
 ```
 
 ## UI System (`src/engine/ui/`)
 
-The Kaiju Engine features an optional web-inspired UI system with HTML/CSS-like layout, full event handling, and a markup system for declarative UI creation. The UI renders on a separate orthographic camera (`host.Cameras.UI`) from the main 3D rendering. You can choose construct the UI without using any HTML/CSS markup, developers can create stylizers directly.
+The Kaiju Engine features an optional web-inspired UI system with HTML/CSS-like layout, full event handling, and a markup system for declarative UI creation. The UI renders on a separate orthographic camera (`host.Cameras.UI`) from the main 3D rendering. You can choose to construct the UI without using any HTML/CSS markup, developers can create stylizers directly.
+
+Kaiju Engine has NO JavaScript runtime. All .go.html files are Go templates parsed by engine/ui/markup/document (html_parser.go uses html/template + custom funcMap). onclick="someFunc" attributes map to a SINGLE Go function name in the funcs map passed to CommonWorkspace.InitializeWithUI (or equivalent). Multiple JS-style calls like "setActiveTool(this); clickToolRaise()" are invalid. CSS is custom-parsed (markup/css + Stylizer + ElementLayoutStylizer), classes managed via document.SetElementClasses(elm, "materialIcon", "active"), elm.HasClass(), elm.ClassList(), or SetClasses. UI elements (ui.Panel, ui.Button, ui.Label, etc.) are backed by engine.Entity + custom layout/dirty flags + Vulkan rendering. Active states for tools use CSS classes like .active with editor accent colors (#682A2D/#881E1E) + Go-side class management in click handlers (see settings_workspace for SetElementClasses pattern). This understanding must ALL UI work in engine and in editor.
 
 ### Architecture
 
@@ -612,7 +776,7 @@ checkbox.Init()
 
 // Create a progress bar
 progress := man.Add().ToProgressBar()
-progress.Init()
+progress.Init(texture, texture)
 ```
 
 ### Element Types
@@ -672,7 +836,7 @@ button.Base().AddEvent(ui.EventTypeEnter, func() {
 
 // Add change handler (for inputs, sliders, etc.)
 input.Base().AddEvent(ui.EventTypeChange, func() {
-    fmt.Println("Input changed:", input.Value())
+    fmt.Println("Input changed:", input.Text())
 })
 
 // Remove event handler
@@ -779,11 +943,11 @@ label.SetWidthAutoHeight(width)
 
 ```go
 // Get/set value
-input.Value()        // Get current text
-input.SetValue("text") // Set text
+input.Text()          // Get current text
+input.SetText("text") // Set text
 
 // Placeholder
-input.Placeholder()        // Get placeholder text
+input.Placeholder().Text() // Get placeholder text
 input.SetPlaceholder("...") // Set placeholder
 
 // Events
@@ -834,63 +998,63 @@ rootPanel := doc.Elements[0].UI.ToPanel()
 ### Complete Example: Creating a Simple UI
 
 ```go
+package main
+
 import (
+    "reflect"
+
+    "kaijuengine.com/bootstrap"
     "kaijuengine.com/engine"
+    "kaijuengine.com/engine/assets"
     "kaijuengine.com/engine/ui"
     "kaijuengine.com/matrix"
-    "kaijuengine.com/rendering"
-    "kaijuengine.com/registry/shader_data_registry"
+    "kaijuengine.com/rendering/textures"
 )
 
-type Game struct {
-    host       *engine.Host
-    uiMan      ui.Manager
-    myButton   *ui.Button
-    myLabel    *ui.Label
-    myPanel    *ui.Panel
+type Game struct{ uiMan ui.Manager }
+
+func (Game) PluginRegistry() []reflect.Type { return nil }
+
+func (Game) ContentDatabase() (assets.Database, error) {
+    return assets.NewFileDatabase("game_content")
 }
 
 func (g *Game) Launch(host *engine.Host) {
-    g.host = host
-    
-    // Initialize UI Manager
     g.uiMan.Init(host)
-    
-    // Create a root panel (fills window)
-    g.myPanel = g.uiMan.Add().ToPanel()
-    g.myPanel.Init(nil, ui.ElementTypePanel)
-    g.myPanel.SetColor(matrix.ColorGray().ScaleAlpha(0.8))
-    g.myPanel.SetMargin(10, 10, 10, 10)
-    g.myPanel.SetPadding(10, 10, 10, 10)
-    
-    // Create a label
-    g.myLabel = g.uiMan.Add().ToLabel()
-    g.myLabel.Init("Hello, Kaiju!")
-    g.myLabel.SetFontSize(24.0)
-    g.myLabel.SetColor(matrix.ColorWhite())
-    g.myPanel.AddChild(g.myLabel.Base())
-    
-    // Create a button
-    g.myButton = g.uiMan.Add().ToButton()
-    // Get texture from cache
-    tex, _ := host.TextureCache().Texture("square", rendering.TextureFilterLinear)
-    g.myButton.Init(tex, "Click Me")
-    g.myButton.Base().Layout().SetMargin(0, 10, 0, 0)
-    g.myPanel.AddChild(g.myButton.Base())
-    
-    // Add click event
-    g.myButton.Base().AddEvent(ui.EventTypeClick, func() {
-        g.myLabel.SetText("Button Clicked!")
+    tex, err := host.TextureCache().Texture(assets.TextureSquare, textures.TextureFilterLinear)
+    if err != nil {
+        panic(err)
+    }
+
+    panel := g.uiMan.Add().ToPanel()
+    panel.Init(tex, ui.ElementTypePanel)
+    panel.SetColor(matrix.NewColor(0.5, 0.5, 0.5, 0.8))
+    panel.Base().Layout().SetMargin(10, 10, 10, 10)
+    panel.Base().Layout().SetPadding(10, 10, 10, 10)
+
+    label := g.uiMan.Add().ToLabel()
+    label.Init("Hello, Kaiju!")
+    label.SetFontSize(24)
+    label.SetColor(matrix.ColorWhite())
+    panel.AddChild(label.Base())
+
+    button := g.uiMan.Add().ToButton()
+    button.Init(tex, "Click Me")
+    button.Base().Layout().Scale(150, 40)
+    button.Base().Layout().SetMargin(0, 10, 0, 0)
+    panel.AddChild(button.Base())
+    button.Base().AddEvent(ui.EventTypeClick, func() {
+        label.SetText("Button Clicked!")
     })
-    
-    // Add hover events
-    g.myButton.Base().AddEvent(ui.EventTypeEnter, func() {
-        g.myButton.SetColor(matrix.ColorGreen())
+    button.Base().AddEvent(ui.EventTypeEnter, func() {
+        button.SetColor(matrix.ColorGreen())
     })
-    g.myButton.Base().AddEvent(ui.EventTypeExit, func() {
-        g.myButton.SetColor(matrix.ColorWhite())
+    button.Base().AddEvent(ui.EventTypeExit, func() {
+        button.SetColor(matrix.ColorWhite())
     })
 }
+
+func getGame() bootstrap.GameInterface { return &Game{} }
 ```
 
 ### Update Cycle
@@ -914,20 +1078,21 @@ uiCamera := host.Cameras.UI
 ## Building the Project
 
 ### Prerequisites
-- Go 1.25.0+
-- C build tools
+- Go 1.27.0+
+- Desktop builds use `CGO_ENABLED=0`. Set this in the shell before building or testing. Android packaging still requires CGO and the NDK.
 - Vulkan SDK
 
 ### Build Command
 
 ```bash
 cd src
-go build -tags="debug,editor" -o ../ ./
+go build -tags="debug,editor,filedrop" -o ../ ./
 ```
 
 ### Build Tags
 
 - `debug`: Include debug information
+- `tracefine`: With `debug`, also record per-element trace regions (`tracing.NewFineRegion`), such as each UI element's update. Leave it off for normal profiling so traces stay readable with many elements.
 - `editor`: Build with editor support
 - Platform-specific: `.windows.go`, `.darwin.go`, `.linux.go`, `.android.go`
 

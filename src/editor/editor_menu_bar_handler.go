@@ -1,172 +1,68 @@
 /******************************************************************************/
 /* editor_menu_bar_handler.go                                                 */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package editor
 
 import (
-	"kaijuengine.com/editor/editor_overlay/confirm_prompt"
-	"kaijuengine.com/editor/editor_overlay/input_prompt"
-	"kaijuengine.com/editor/editor_plugin"
-	"kaijuengine.com/editor/project"
-	"kaijuengine.com/editor/project/project_database/content_database"
-	"kaijuengine.com/editor/project/project_file_system"
-	"kaijuengine.com/platform/profiler/tracing"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"text/template"
+
+	"kaijuengine.com/editor/editor_action"
+	"kaijuengine.com/editor/editor_overlay/confirm_prompt"
+	"kaijuengine.com/editor/editor_overlay/input_prompt"
+	"kaijuengine.com/editor/editor_plugin"
+	"kaijuengine.com/editor/editor_workspace/settings_workspace"
+	"kaijuengine.com/editor/editor_workspace/stage_workspace"
+	"kaijuengine.com/editor/project"
+	"kaijuengine.com/editor/project/project_database/content_database"
+	"kaijuengine.com/editor/project/project_file_system"
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering"
 )
 
-// StageWorkspaceSelected will inform the editor that the developer has
-// changed to the stage workspace. This is an exposed function to meet the
-// interface needs of [menu_bar.MenuBarHandler].
-func (ed *Editor) StageWorkspaceSelected() {
-	ed.setWorkspaceState(WorkspaceStateStage)
-}
-
-// ContentWorkspaceSelected will inform the editor that the developer has
-// changed to the content workspace. This is an exposed function to meet the
-// interface needs of [menu_bar.MenuBarHandler].
-func (ed *Editor) ContentWorkspaceSelected() {
-	ed.setWorkspaceState(WorkspaceStateContent)
-}
-
-// ShadingWorkspaceSelected will inform the editor that the developer has
-// changed to the shading workspace. This is an exposed function to meet the
-// interface needs of [menu_bar.MenuBarHandler].
-func (ed *Editor) ShadingWorkspaceSelected() {
-	ed.setWorkspaceState(WorkspaceStateShading)
-}
-
-func (ed *Editor) VfxWorkspaceSelected() {
-	ed.setWorkspaceState(WorkspaceStateVfx)
-}
-
-// UIWorkspaceSelected will inform the editor that the developer has changed to
-// the ui workspace. This is an exposed function to meet the interface needs of
-// [menu_bar.MenuBarHandler].
-func (ed *Editor) UIWorkspaceSelected() {
-	ed.setWorkspaceState(WorkspaceStateUI)
-}
-
-// SettingsWorkspaceSelected will inform the editor that the developer has
-// changed to the settings workspace. This is an exposed function to meet the
-// interface needs of [menu_bar.MenuBarHandler].
-func (ed *Editor) SettingsWorkspaceSelected() {
-	ed.setWorkspaceState(WorkspaceStateSettings)
+// WorkspaceSelected switches the active workspace to the one with the given
+// id. Called by the menu bar when the user clicks a tab and by plugins via
+// editor_workspace.WorkspaceEditorInterface.SelectWorkspace.
+func (ed *Editor) WorkspaceSelected(id string) {
+	ed.Actions().Run(editor_action.Request{
+		ID:     ActionEditorOpenWorkspace,
+		Params: editor_action.Params(workspaceActionArgs{Workspace: id}),
+		Source: editor_action.SourceMenu,
+	})
 }
 
 func (ed *Editor) Build(buildMode project.GameBuildMode) {
-	ed.SaveCurrentStageWithCallback(func(saved bool) {
-		if !saved {
-			return
-		}
-		if !ed.ensureMainStageExists() {
-			return
-		}
-		// goroutine
-		go ed.project.CompileGame(buildMode)
-		// goroutine
-		go ed.project.Package(ed.host.AssetDatabase())
-	})
+	ed.requestBuild(buildMode, false, false)
 }
 
 func (ed *Editor) BuildAndRun(buildMode project.GameBuildMode) {
-	ed.SaveCurrentStageWithCallback(func(saved bool) {
-		if !saved {
-			return
-		}
-		if !ed.ensureMainStageExists() {
-			return
-		}
-		wg := sync.WaitGroup{}
-		wg.Add(2)
-		// goroutine
-		go func() {
-			ed.project.CompileGame(buildMode)
-			wg.Done()
-		}()
-		// goroutine
-		go func() {
-			// Archiving isn't required for debug builds as they don't use
-			// the packaged content archive, but we still need to write any
-			// generated files like the starting stage id
-			if buildMode == project.GameBuildModeDebug {
-				ed.project.PackageDebug()
-			} else {
-				ed.project.Package(ed.host.AssetDatabase())
-			}
-			wg.Done()
-		}()
-		// goroutine
-		go func() {
-			wg.Wait()
-			ed.project.Run()
-		}()
-	})
+	ed.requestBuild(buildMode, true, false)
 }
 
 func (ed *Editor) BuildAndRunCurrentStage() {
-	ed.SaveCurrentStageWithCallback(func(saved bool) {
-		if !saved {
-			return
-		}
-		stageId := ed.stageView.Manager().StageId()
-		wg := sync.WaitGroup{}
-		wg.Add(1)
-		// goroutine
-		go func() {
-			ed.project.CompileDebug()
-			wg.Done()
-		}()
-		// Archiving isn't required for build and run current stage because
-		// debug builds don't use the packaged content archive
-		// goroutine
-		//go func() {
-		//	ed.project.Package(ed.host.AssetDatabase())
-		//	wg.Done()
-		//}()
-		// goroutine
-		go func() {
-			wg.Wait()
-			ed.project.Run("-startStage", stageId)
-		}()
-	})
+	ed.requestBuild(project.GameBuildModeDebug, true, true)
+}
+
+func (ed *Editor) requestBuild(mode project.GameBuildMode, play, currentStage bool) {
+	id := ActionEditorBuild
+	if play {
+		id = ActionEditorBuildAndRun
+	}
+	args := buildActionArgs{Mode: "debug", CurrentStage: currentStage}
+	if mode == project.GameBuildModeRelease {
+		args.Mode = "release"
+	}
+	if r := ed.Actions().Run(editor_action.Request{ID: id, Source: editor_action.SourceMenu, Params: args}); !r.OK {
+		slog.Error("cannot start build", "error", r.Error)
+	}
 }
 
 // OpenCodeEditor will run a command specified in CodeEditor settings entry
@@ -176,7 +72,7 @@ func (ed *Editor) BuildAndRunCurrentStage() {
 // func (ed *Editor) OpenVSCodeProject() {
 func (ed *Editor) OpenCodeEditor() {
 	defer tracing.NewRegion("Editor.OpenCodeEditor").End()
-	ed.openCodeEditor(ed.project.FileSystem().FullPath(""))
+	ed.OpenCodeEditorAt(ed.project.FileSystem().FullPath(""))
 }
 
 func (ed *Editor) CreateNewStage() {
@@ -189,11 +85,13 @@ func (ed *Editor) CreateNewStage() {
 			CancelText:  "No",
 			OnConfirm: func() {
 				ed.FocusInterface()
+				ed.stageView.StopInteractiveTool()
 				ed.stageView.Manager().NewStage()
 			},
 			OnCancel: func() { ed.FocusInterface() },
 		})
 	} else {
+		ed.stageView.StopInteractiveTool()
 		ed.stageView.Manager().NewStage()
 	}
 }
@@ -201,90 +99,115 @@ func (ed *Editor) CreateNewStage() {
 // SaveCurrentStage will save the currently open stage file. This is an exposed
 // function to meet the interface needs of [menu_bar.MenuBarHandler].
 func (ed *Editor) SaveCurrentStage() {
-	defer tracing.NewRegion("Editor.SaveCurrentStage").End()
-	if !ed.history.HasPendingChanges() {
-		return
-	}
-	sm := ed.stageView.Manager()
-	if sm.IsNew() {
-		ed.BlurInterface()
-		input_prompt.Show(ed.host, input_prompt.Config{
-			Title:       "Name stage",
-			Description: "What would you like to name your stage?",
-			Placeholder: "Stage name...",
-			Value:       "New Stage",
-			ConfirmText: "Save",
-			CancelText:  "Cancel",
-			OnConfirm: func(name string) {
-				ed.FocusInterface()
-				ed.saveNewStage(strings.TrimSpace(name))
-			},
-			OnCancel: func() { ed.FocusInterface() },
-		})
-	} else {
-		ed.saveCurrentStageWithoutNameInput()
-	}
+	ed.SaveCurrentStageWithCallback(func(bool) {})
 }
 
 func (ed *Editor) SaveCurrentStageWithCallback(cb func(bool)) {
+	ed.saveForAction(func(err error) {
+		if err != nil && err != errSaveCancelled {
+			slog.Error("failed to save the current stage", "error", err)
+		}
+		cb(err == nil)
+	})
+}
+
+var errSaveCancelled = errors.New("stage save cancelled")
+
+func (ed *Editor) saveForAction(done func(error)) {
 	defer tracing.NewRegion("Editor.SaveCurrentStage").End()
-	if !ed.history.HasPendingChanges() {
-		cb(true)
+	if err := ed.stageView.Manager().CheckStageReady(); err != nil {
+		done(err)
 		return
 	}
+	if !ed.history.HasPendingChanges() {
+		done(nil)
+		return
+	}
+	ed.saveStageWithPrompt(done)
+}
+
+func (ed *Editor) saveStageWithPrompt(done func(error)) {
 	sm := ed.stageView.Manager()
-	if sm.IsNew() {
-		ed.BlurInterface()
-		input_prompt.Show(ed.host, input_prompt.Config{
-			Title:       "Name stage",
-			Description: "What would you like to name your stage?",
-			Placeholder: "Stage name...",
-			Value:       "New Stage",
-			ConfirmText: "Save",
-			CancelText:  "Cancel",
-			OnConfirm: func(name string) {
-				ed.FocusInterface()
-				ed.saveNewStage(strings.TrimSpace(name))
-				cb(true)
-			},
-			OnCancel: func() {
-				ed.FocusInterface()
-				cb(false)
-			},
-		})
-	} else {
-		ed.saveCurrentStageWithoutNameInput()
-		cb(true)
+	if !sm.IsNew() {
+		done(ed.saveStage(""))
+		return
+	}
+	ed.BlurInterface()
+	_, err := input_prompt.Show(ed.host, input_prompt.Config{
+		Title: "Name stage", Description: "What would you like to name your stage?",
+		Placeholder: "Stage name...", Value: "New Stage",
+		ConfirmText: "Save", CancelText: "Cancel",
+		OnConfirm: func(name string) {
+			ed.FocusInterface()
+			done(ed.saveStage(strings.TrimSpace(name)))
+		},
+		OnCancel: func() {
+			ed.FocusInterface()
+			done(errSaveCancelled)
+		},
+	})
+	if err != nil {
+		ed.FocusInterface()
+		done(err)
 	}
 }
 
 func (ed *Editor) CreateNewCamera() {
-	ed.workspaces.stage.CreateNewCamera()
+	if s, ok := workspaceAs[*stage_workspace.StageWorkspace](ed, stage_workspace.ID); ok {
+		s.CreateNewCamera()
+	}
 }
 
 func (ed *Editor) CreateNewEntity() {
+	s, ok := workspaceAs[*stage_workspace.StageWorkspace](ed, stage_workspace.ID)
+	if !ok {
+		return
+	}
 	ed.history.BeginTransaction()
 	defer ed.history.CommitTransaction()
-	e, _ := ed.workspaces.stage.CreateNewEntity()
+	e, _ := s.CreateNewEntity()
 	m := ed.stageView.Manager()
 	m.ClearSelection()
 	m.SelectEntity(e)
 }
 
 func (ed *Editor) CreateNewLight() {
-	ed.workspaces.stage.CreateNewLight()
+	if s, ok := workspaceAs[*stage_workspace.StageWorkspace](ed, stage_workspace.ID); ok {
+		s.CreateNewLight()
+	}
+}
+
+func (ed *Editor) CreatePrimitive(primitive rendering.PrimitiveMesh) {
+	ed.StageWorkspace().CreatePrimitive(primitive)
+}
+
+func (ed *Editor) ConnectSelectedAsDistanceChain() {
+	ed.StageWorkspace().ConnectSelectedAsDistanceChain()
+}
+
+func (ed *Editor) ConnectSelectedAsRope() {
+	ed.StageWorkspace().ConnectSelectedAsRope()
+}
+
+func (ed *Editor) ConnectSelectedAsHingeChain() {
+	ed.StageWorkspace().ConnectSelectedAsHingeChain()
 }
 
 func (ed *Editor) CreatePluginProject(path string) {
-	if err := editor_plugin.CreatePluginProject(path); err == nil {
-		ed.openCodeEditor(path)
+	if err := editor_plugin.CreatePluginProject(path); err != nil {
+		slog.Error("failed to create plugin project", "path", path, "error", err)
+		return
 	}
+	if s, ok := workspaceAs[*settings_workspace.SettingsWorkspace](ed, settings_workspace.ID); ok {
+		s.RequestReload()
+	}
+	ed.OpenCodeEditorAt(path)
 }
 
 func (ed *Editor) CreateHtmlUiFile(name string) {
 	tplPath := filepath.Join(project_file_system.ProjectFileTemplates,
 		"html_file_template.html.txt")
-	data, err := ed.project.FileSystem().ReadFile(tplPath)
+	data, err := ed.project.FileSystem().ReadEngineFile(tplPath)
 	if err != nil {
 		slog.Error("failed to read the html template file", "file", tplPath, "error", err)
 		return
@@ -311,58 +234,107 @@ func (ed *Editor) CreateHtmlUiFile(name string) {
 	}
 }
 
-func (ed *Editor) saveCurrentStageWithoutNameInput() {
+// SetGridVisible records the developer's preference for the editor viewport
+// grid, persists it to the global editor settings, and applies the change to
+// the live stage view if one is initialized.
+func (ed *Editor) SetGridVisible(visible bool) {
+	defer tracing.NewRegion("Editor.SetGridVisible").End()
+	ed.stageView.SetGridVisible(visible)
+	if ed.settings.ShowGrid == visible {
+		return
+	}
+	ed.settings.ShowGrid = visible
+	ed.settings.ViewportGrid.Visible = visible
+	if err := ed.settings.Save(); err != nil {
+		slog.Error("failed to save editor settings after grid toggle", "error", err)
+	}
+}
+
+func (ed *Editor) CreateCssStylesheetFile(name string) {
+	sb := strings.Builder{}
+	sb.WriteString("/* ")
+	sb.WriteString(name)
+	sb.WriteString(" */")
+	pfs := ed.ProjectFileSystem()
+	cache := ed.Cache()
+	ids := content_database.ImportRaw(name, []byte(sb.String()), content_database.Css{}, pfs, cache)
+	if len(ids) > 0 {
+		ed.events.OnContentAdded.Execute(ids)
+		cc, err := cache.Read(ids[0])
+		if err != nil {
+			exec.Command("code", pfs.FullPath(""), pfs.FullPath(cc.ContentPath())).Run()
+		}
+	}
+}
+
+func (ed *Editor) saveStage(name string) error {
+	if err := ed.writeStage(name); err != nil {
+		return err
+	}
+	return ed.recordStageSave()
+}
+
+// An automation transaction can roll back until the stage is on disk. Record
+// its history position only after the caller commits that transaction.
+func (ed *Editor) writeStage(name string) error {
 	sm := ed.stageView.Manager()
-	if err := sm.SaveStage(ed.project.CacheDatabase(), ed.project.FileSystem()); err == nil {
-		ed.history.SetSavePosition()
-		ed.Project().Settings.EditorSettings.LatestOpenStage = sm.StageId()
-		ed.Project().Settings.Save(ed.ProjectFileSystem())
+	if err := sm.CheckStageReady(); err != nil {
+		return err
+	}
+	fresh := sm.IsNew()
+	if fresh {
+		if name == "" {
+			return errors.New("stage name cannot be empty")
+		}
+		if err := sm.SetStageId(name, ed.Cache()); err != nil {
+			return err
+		}
+	}
+	if err := sm.SaveStage(ed.Cache(), ed.ProjectFileSystem()); err != nil {
+		if fresh {
+			sm.ResetUnsavedIdentity()
+		}
+		return err
+	}
+	if fresh {
+		ed.events.OnContentAdded.Execute([]string{sm.StageId()})
 	} else {
-		slog.Error("failed to save the current stage", "error", err)
+		ed.events.OnContentChangesSaved.Execute(sm.StageId())
 	}
+	return nil
 }
 
-func (ed *Editor) ensureMainStageExists() bool {
-	if ed.project.Settings.EntryPointStage == "" {
-		slog.Error("failed to build, 'main stage' not set in project settings")
-		return false
+func (ed *Editor) recordStageSave() error {
+	ed.history.SetSavePosition()
+	first := ed.project.Settings.EntryPointStage == ""
+	if err := ed.project.StageSaved(ed.stageView.Manager().StageId()); err != nil {
+		return fmt.Errorf("stage saved, refreshing project: %w", err)
 	}
-	return true
+	if first {
+		if s, ok := workspaceAs[*settings_workspace.SettingsWorkspace](ed, settings_workspace.ID); ok {
+			s.RequestReload()
+		}
+	}
+	return nil
 }
 
-func (ed *Editor) saveNewStage(name string) {
-	if name == "" {
-		slog.Error("name was blank for the stage, can't save")
-		return
-	}
-	sm := ed.stageView.Manager()
-	if err := sm.SetStageId(name, ed.Cache()); err != nil {
-		slog.Error("failed to save stage", "error", err)
-		return
-	}
-	ed.saveCurrentStageWithoutNameInput()
-	id := sm.StageId()
-	ed.events.OnContentAdded.Execute([]string{id})
-	// If the entry point stage hasn't yet been created in the
-	// settings, assume that this stage will be the one.
-	ps := &ed.project.Settings
-	if ps.EntryPointStage == "" {
-		ps.EntryPointStage = id
-		ps.Save(ed.project.FileSystem())
-		ed.workspaces.settings.RequestReload()
-	}
-}
-
-func (ed *Editor) openCodeEditor(path string) {
-	defer tracing.NewRegion("Editor.openCodeEditor").End()
+func (ed *Editor) OpenCodeEditorAt(path string) {
+	defer tracing.NewRegion("Editor.OpenCodeEditorAt").End()
 	// TODO:  If this is a file path, the space split won't be enough
-	fullArgs := strings.Split(ed.settings.CodeEditor, " ")
+	fullArgs := strings.Fields(ed.settings.CodeEditor)
+	if len(fullArgs) == 0 {
+		slog.Error("failed to launch code editor", "error", "code editor command is empty")
+		return
+	}
 	command := fullArgs[0]
 	var args []string
 	if len(fullArgs) > 1 {
 		args = append(args, fullArgs[1:]...)
 	}
 	args = append(args, path)
-	// goroutine
-	go exec.Command(command, args...).Run()
+	go func() {
+		if err := exec.Command(command, args...).Run(); err != nil {
+			slog.Error("failed to launch code editor", "command", command, "path", path, "error", err)
+		}
+	}()
 }

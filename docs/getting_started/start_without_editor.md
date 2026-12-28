@@ -11,9 +11,9 @@ This guide explains how to build and run a Kaiju game **without** using the grap
 ---
 ## Prerequisites
 
-* **Go 1.22+** installed and available on your `PATH`.
+* **Go 1.27+** installed and available on your `PATH`.
 * A recent **Git** client to clone the repository.
-* A C compiler is required because the engine relies on CGo.
+* Use `CGO_ENABLED=0` for desktop builds. Android packaging still requires the NDK.
 
 ---
 ## 1. Clone the repository
@@ -32,11 +32,11 @@ The file `src/main.test.go` contains the build constraint:
 //go:build !editor
 ```
 
-This means it is compiled **only** when the `editor` tag is **absent**. The default VS Code tasks in this repository build with `-tags=editor`. To build a binary that runs the pure‑code path, invoke `go build` **without** that flag:
+This means it is compiled **only** when the `editor` tag is **absent**. The default VS Code tasks in this repository build with `-tags=editor,filedrop`. To build a binary that runs the pure-code path, invoke `go build` **without** those flags:
 
 ```powershell
 # Build from the src directory and output the executable one level up
-go build .
+go build -o kaiju .
 ```
 
 The resulting `kaiju` executable lives in the repository root.

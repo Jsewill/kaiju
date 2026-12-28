@@ -1,0 +1,334 @@
+#version 450
+#ifdef KAIJU_STATIC_PAGED
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
+// One leaf per invocation (ID queries) or workgroup (instance records).
+// The persistent placement IDs
+// stay in index order. Bit i in the output selects placement first+i.
+// See rendering/scene_visibility/cells.go for the uint32 buffer layout.
+#ifdef KAIJU_STATIC_IDS
+// One lane per placement. No cooperative 64-byte record copy is needed.
+layout(local_size_x=32) in;
+#else
+layout(local_size_x=64) in;
+#endif
+layout(std430,set=0,binding=0) buffer Cells { uint data[]; };
+
+#ifdef KAIJU_STATIC_PAGED
+// Each view owns its header, active leaf IDs, command and compacted output.
+// Binding 1 retains the original packed leaf, box and matrix offsets. Tiers
+// and material sections can address the same immutable source concurrently.
+layout(std430,set=0,binding=1) readonly buffer Placements { uint placementData[]; };
+layout(std430,set=0,binding=3) readonly buffer HostPlacements { uint hostData[]; };
+
+// Private per invocation. Cooperative groups use a uniform branch, even
+// when lanes copy records classified by other lanes of the same leaf.
+bool fromHost;
+uint cellAt(uint i) {
+    uint leaf = data[data[2]+i];
+    fromHost = (leaf & 0x80000000u) != 0u;
+    return data[5] + 10u * (leaf & 0x7fffffffu);
+}
+
+uint sourceWord(uint at) {
+    // Avoid speculative host-memory loads for already promoted leaves.
+    [[branch]] if (fromHost) return hostData[at];
+    return placementData[at];
+}
+#else
+#define sourceWord(at) data[at]
+#define cellAt(i) (data[1] + 10u * (i))
+#endif
+
+#ifdef KAIJU_STATIC_HIZ
+#include "depth_occlusion.glsl"
+layout(push_constant) uniform History {
+    mat4 clipFromWorld;
+    uvec2 size;
+} history;
+shared uint rejected;
+
+void addRejections(uint pose, uint count) {
+    if (count != 0)
+        atomicAdd(data[data[3] + 5*data[4]*gl_NumWorkGroups.y + pose], count);
+}
+#endif
+
+vec3 read3(uint at) {
+    return uintBitsToFloat(uvec3(data[at], data[at+1], data[at+2]));
+}
+
+#ifdef KAIJU_STATIC_PAGED
+vec3 readBounds(uint at) {
+    [[branch]] if (fromHost)
+        return uintBitsToFloat(uvec3(hostData[at], hostData[at+1], hostData[at+2]));
+    return uintBitsToFloat(uvec3(placementData[at], placementData[at+1], placementData[at+2]));
+}
+#else
+#define readBounds read3
+#endif
+
+// Keep the CPU plane equation's operand order on boundaries.
+float distanceToPlane(vec3 p, vec3 n, float offset) {
+    precise float d = n.x*p.x + n.y*p.y + n.z*p.z + offset;
+    return d;
+}
+
+const uint outside = 64u; // distinct from the six partial-plane bits
+
+uint cellPlanes(vec3 lo, vec3 hi, uint camera, uint sides) {
+    uint partial = 0;
+    for (uint i = 0; i < 6; ++i) {
+        uint at = camera + i*4;
+        vec3 normal = read3(at);
+        float offset = uintBitsToFloat(data[sides != 0 && i < 4 ? sides+i : at+3]);
+        bvec3 positive = greaterThan(normal, vec3(0.0));
+        if (distanceToPlane(mix(lo, hi, positive), normal, offset) < 0.0) return outside;
+        if (distanceToPlane(mix(hi, lo, positive), normal, offset) < 0.0) partial |= 1u << i;
+    }
+    return partial;
+}
+
+bool intersects(vec3 low, vec3 high, uint camera, uint sides, uint bits) {
+    if (bits == outside) return false;
+    for (; bits != 0; bits &= bits-1) {
+        uint i = uint(findLSB(bits));
+        uint at = camera + 4*i;
+        vec3 normal = read3(at);
+        vec3 p = mix(low, high, greaterThan(normal, vec3(0.0)));
+        float offset = uintBitsToFloat(data[sides != 0 && i < 4 ? sides+i : at+3]);
+        if (distanceToPlane(p, normal, offset) < 0.0) return false;
+    }
+    return true;
+}
+
+#ifdef KAIJU_STATIC_IDS
+// Only affine, rigid camera sections use this path. The absolute linear
+// transform encloses reflected, nonuniformly scaled and sheared boxes.
+bool sectionIntersects(uint section, uint model, uint camera, uint bits, float pixelScale) {
+    vec3 x = readBounds(model), y = readBounds(model+4), z = readBounds(model+8);
+    vec3 origin = readBounds(model+12);
+    vec3 center = read3(section), extent = read3(section+3);
+    mat3 scale = mat3(abs(x), abs(y), abs(z));
+    vec3 world = mat3(x, y, z)*center + origin;
+    // Allow for rounding of both the box and the transformed vertices,
+    // including cancellation between a large local offset and translation.
+    vec3 pad = 2e-6 * (vec3(1.0) + abs(origin) + scale*(abs(center)+extent));
+    vec3 radius = scale*extent + pad;
+    // Match appendRanges: leave two pixels at the furthest possible
+    // vertex so a projection jitter cannot reveal a rejected section.
+    float farthest = distance(world, read3(camera+24)) + length(radius);
+    radius += vec3(2.0*max(1.0, farthest)/pixelScale);
+    return intersects(world-radius, world+radius, camera, 0, bits);
+}
+#endif
+
+uint classify(uint cell, uint camera, uint start, uint stepSize) {
+    vec3 lo = readBounds(cell+2), hi = readBounds(cell+5);
+    uint partial = cellPlanes(lo, hi, camera, 0);
+    uint other = outside, sides = 0;
+#ifdef KAIJU_STATIC_IDS
+    uint hull = 0, section = 0;
+#endif
+    // Static records reserve the leading model words of the shared template.
+    // A diagonal shadow scroll supplies four alternate side-plane offsets
+    // here. The two strips share depth, LOD and one compacted draw stream.
+    if (data[9]-data[10] >= 16 && gl_NumWorkGroups.y == 1 && data[4] == 1) {
+        uint at = data[1]-data[9];
+#ifdef KAIJU_STATIC_IDS
+        // A compact shadow stream can run alone when the remaining
+        // cascades are cached. Use the same three extra receiver planes
+        // as scene_casters.comp, independent of the input memory tier.
+        if (data[at] == 3u) {
+            section = at+1;
+        } else if (data[at] == 2u) {
+            if (partial == outside) return 0;
+            hull = at+1;
+        } else
+#endif
+        if (data[at] != 0) {
+            sides = at+1;
+            other = cellPlanes(lo, hi, camera, sides);
+        }
+    }
+    if (partial == outside && other == outside) return 0;
+    if (other == 0) partial = 0;
+    uint count = sourceWord(cell+1);
+    uint mask = 0xffffffffu >> (32u-count);
+    vec3 detail = read3(camera+27);
+#ifdef KAIJU_STATIC_HIZ
+    bool useDepth = history.size.x != 0;
+#endif
+#ifdef KAIJU_STATIC_IDS
+    bool accepted = partial == 0 && detail.x == 0.0;
+#ifdef KAIJU_STATIC_HIZ
+    accepted = accepted && !useDepth;
+#endif
+    accepted = accepted && hull == 0;
+    if (accepted) return mask;
+#elif defined(KAIJU_STATIC_HIZ)
+    if (partial == 0 && detail.x == 0.0 && !useDepth) return mask;
+#else
+    if (partial == 0 && detail.x == 0.0) return mask;
+#endif
+
+    for (uint j = start; j < count; j += stepSize) {
+        uint box = sourceWord(cell) + 6*j;
+        vec3 low = readBounds(box), high = readBounds(box+3);
+        if (detail.x != 0.0) {
+            precise vec3 delta = (low+high)*0.5 - read3(camera+24);
+            precise vec3 extent = (high-low)*0.5;
+            precise float d2 = dot(delta, delta);
+            precise float r2 = dot(extent, extent)*detail.x*detail.x;
+            if (r2 < detail.y*detail.y*d2 || (detail.z != 0.0 && r2 >= detail.z*detail.z*d2)) {
+                mask &= ~(1u << j);
+                continue;
+            }
+        }
+        if (!intersects(low, high, camera, 0, partial) &&
+            !intersects(low, high, camera, sides, other)) {
+            mask &= ~(1u << j);
+            continue;
+        }
+#ifdef KAIJU_STATIC_IDS
+        if (hull != 0 && !intersects(low, high, hull, 0, 7u)) {
+            mask &= ~(1u << j);
+            continue;
+        }
+        // A fully accepted leaf needs no model fetch. Never refine the
+        // bounds used for placement LOD, shadows or depth classification.
+        if (section != 0 && partial != 0 && detail.x > 0.0) {
+            uint model = data[7] + (sourceWord(cell+9) + j)*16u;
+            if (!sectionIntersects(section, model, camera, partial, detail.x)) {
+                mask &= ~(1u << j);
+                // Early camera mode has no depth history. The first child
+                // records parent survivors lost to this finer frustum test.
+                if (data[section+6] != 0) atomicAdd(data[data[3]+5], 1u);
+                continue;
+            }
+        }
+#endif
+#ifdef KAIJU_STATIC_HIZ
+        if (useDepth && depthBoxOccluded(low, high, history.clipFromWorld, history.size)) {
+            mask &= ~(1u << j);
+            // The cooperative path needs just one global counter update
+            // per leaf. The large-dispatch fallback owns a leaf per lane.
+            if (stepSize == 32) atomicAdd(rejected, 1u);
+            else addRejections(gl_GlobalInvocationID.y, 1u);
+        }
+#endif
+    }
+    return mask;
+}
+
+// Classify the 32 boxes together. Each half of the workgroup then copies
+// consecutive words of a record, rather than striding through 64 leaves.
+shared uint visible;
+shared uint firstInstance;
+shared uint sources[32];
+
+uint sourceStride() {
+#ifdef KAIJU_STATIC_PAGED
+    return 16u;
+#else
+    return (data[8]-data[7])/data[6];
+#endif
+}
+
+void compactLeaf(uint index, uint pose) {
+    uint lane = gl_LocalInvocationIndex;
+    uint cell = cellAt(index);
+    if (lane == 0) visible = 0;
+#ifdef KAIJU_STATIC_HIZ
+    if (lane == 0) rejected = 0;
+#endif
+    barrier();
+    if (lane < sourceWord(cell+1)) {
+        uint bit = 1u << lane;
+        if ((classify(cell, 11 + 30*pose, lane, 32) & bit) != 0)
+            atomicOr(visible, bit);
+    }
+    barrier();
+    uint mask = visible;
+    if (lane == 0) {
+#ifdef KAIJU_STATIC_HIZ
+        addRejections(pose, rejected);
+#endif
+#ifndef KAIJU_STATIC_PAGED
+        data[data[2] + pose*data[0] + index] = mask;
+#endif
+        if (mask != 0) {
+            uint command = data[3] + 5*(pose*data[4] + sourceWord(cell+8));
+            firstInstance = data[command+4] + atomicAdd(data[command+1], uint(bitCount(mask)));
+        }
+    }
+#ifdef KAIJU_STATIC_IDS
+    barrier();
+    if ((mask & (1u << lane)) != 0) {
+        uint offset = uint(bitCount(mask & ((1u << lane)-1u)));
+        uint model = data[7] + (sourceWord(cell+9) + lane)*16u;
+        data[data[8] + firstInstance + offset] = model | (fromHost ? 0x80000000u : 0u);
+    }
+#else
+    uint stride = data[9], tail = data[10];
+    if (lane < 32 && (mask & (1u << lane)) != 0) {
+        uint offset = uint(bitCount(mask & ((1u << lane)-1u)));
+        sources[offset] = data[7] + (sourceWord(cell+9) + lane)*sourceStride();
+    }
+    barrier();
+    if (mask == 0) return;
+    uint dst = data[8] + (pose*data[6] + firstInstance)*stride;
+    uint words = uint(bitCount(mask))*stride;
+    for (uint i = lane; i < words; i += gl_WorkGroupSize.x) {
+        uint j = i % stride;
+#ifdef KAIJU_STATIC_PAGED
+        data[dst+i] = j < stride-tail ? sourceWord(sources[i/stride]+j) : data[data[1]-stride+j];
+#else
+        uint src = j < stride-tail ? sources[i/stride]+j : data[1]-stride+j;
+        data[dst+i] = data[src];
+#endif
+    }
+#endif
+}
+
+void main() {
+#ifdef KAIJU_STATIC_IDS
+    // Paged draws always use one workgroup per active leaf and one view.
+    compactLeaf(gl_WorkGroupID.x, 0u);
+#else
+    uint index = gl_GlobalInvocationID.x, pose = gl_GlobalInvocationID.y;
+    uint count = data[0];
+    if (data[9] != 0 && gl_NumWorkGroups.x == count) {
+        compactLeaf(gl_WorkGroupID.x, pose);
+        return;
+    }
+    if (index >= count) return;
+    uint cell = cellAt(index);
+    uint mask = classify(cell, 11 + 30*pose, 0, 1);
+#ifndef KAIJU_STATIC_PAGED
+    data[data[2] + pose*count + index] = mask;
+#endif
+    if (mask == 0 || data[4] == 0) return;
+
+    // One reservation per nonempty leaf, with separate command counters for
+    // every prototype and view. Leaves partition each reserved region.
+    uint command = data[3] + 5*(pose*data[4] + sourceWord(cell+8));
+    uint first = data[command+4] + atomicAdd(data[command+1], uint(bitCount(mask)));
+    uint stride = data[9], tail = data[10];
+    uint dst = data[8] + (pose*data[6] + first)*max(stride, 1u);
+    for (uint bits = mask; bits != 0; bits &= bits-1) {
+        uint placement = sourceWord(cell+9) + uint(findLSB(bits));
+#ifndef KAIJU_STATIC_PAGED
+        if (stride == 0) {
+            data[dst++] = data[data[5]+placement];
+        } else
+#endif
+        {
+            uint src = data[7] + placement*sourceStride();
+            for (uint j = 0; j < stride-tail; ++j) data[dst++] = sourceWord(src+j);
+            for (uint j = 0; j < tail; ++j) data[dst++] = data[data[1]-tail+j];
+        }
+    }
+#endif
+}

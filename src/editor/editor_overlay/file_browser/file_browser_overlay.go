@@ -1,71 +1,52 @@
 /******************************************************************************/
 /* file_browser_overlay.go                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package file_browser
 
 import (
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
 	"kaijuengine.com/editor/editor_overlay/input_prompt"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/klib"
+	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/filesystem"
 	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"runtime"
-	"slices"
-	"unicode"
+	"kaijuengine.com/rendering"
 )
 
 type FileBrowser struct {
-	doc            *document.Document
-	uiMan          ui.Manager
-	entryListElm   *document.Element
-	entryTemplate  *document.Element
-	filePath       *document.Element
-	selected       []*document.Element
-	history        []string
-	historyIdx     int
-	config         Config
-	inInputOverlay bool
+	doc                *document.Document
+	uiMan              ui.Manager
+	entryListElm       *document.Element
+	crumbs             *document.Element
+	entries            []browserEntry
+	byDate, descending bool
+	filePath           *document.Element
+	selected           []*document.Element
+	typePrefix         string
+	lastTyped          time.Time
+	history            []string
+	historyIdx         int
+	config             Config
+	inInputOverlay     bool
+	editingPath        bool
+	trailWidth         matrix.Float
 }
 
 type Config struct {
@@ -80,19 +61,71 @@ type Config struct {
 }
 
 type FileBrowserData struct {
+	SystemBrowser      bool
 	Title              string
 	QuickAccessFolders []QuickAccessFolder
+	RecentFolders      []QuickAccessFolder
 	CurrentPath        string
-	OnlyFolders        bool
+	Drives             []QuickAccessFolder
 }
 
 type QuickAccessFolder struct {
 	Name string
 	Path string
+	Icon string
 }
 
+type browserEntry struct {
+	name     string
+	dir      bool
+	symlink  bool
+	modified time.Time
+}
+
+func placeIcon(name string) string {
+	switch name {
+	case "Desktop":
+		return "\ue30a"
+	case "Documents":
+		return "\ue873"
+	case "Downloads":
+		return "\ue2c4"
+	case "Pictures":
+		return "\ue3f4"
+	case "Music":
+		return "\ue405"
+	case "Videos", "Movies":
+		return "\ue04b"
+	case "Home", "UserHome":
+		return "\ue88a"
+	default:
+		return "\ue2c8"
+	}
+}
+
+// Show returns a nil overlay when the system picker handles the request.
+// Both paths deliver the result through config's callbacks.
 func Show(host *engine.Host, config Config) (*FileBrowser, error) {
 	defer tracing.NewRegion("file_browser.Show").End()
+	config = config.withRecentFolders()
+	options := config.dialogOptions()
+	if preferSystem(host.Game()) && filesystem.DialogAvailable(options) {
+		// UI managers defer DisableUpdate until the next frame. Wait for it
+		// before a synchronous dialog can return and re-enable the caller.
+		host.RunAfterFrames(2, func() {
+			if err := config.pick(options, host.Window.OpenDialog, nil); err != nil {
+				slog.Warn("Opening Kaiju browser after system dialog failed", "error", err)
+				if _, err := showKaiju(host, config); err != nil && config.OnCancel != nil {
+					config.OnCancel()
+				}
+			}
+		})
+		return nil, nil
+	}
+	return showKaiju(host, config)
+}
+
+func showKaiju(host *engine.Host, config Config) (*FileBrowser, error) {
 	startPath := config.StartingPath
 	if startPath == "" {
 		switch runtime.GOOS {
@@ -115,63 +148,67 @@ func Show(host *engine.Host, config Config) (*FileBrowser, error) {
 			return nil, fmt.Errorf("unknown platform: %s", runtime.GOOS)
 		}
 	}
+	config.Title = config.dialogTitle()
 	fb := &FileBrowser{
 		historyIdx: -1,
 		config:     config,
 	}
 	fb.uiMan.Init(host)
-	var err error
-	title := fb.config.Title
-	if title == "" {
-		if fb.config.OnlyFolders {
-			if fb.config.MultiSelect {
-				title = "Select one or more folders"
-			} else {
-				title = "Select a folder"
-			}
-		} else {
-			if fb.config.MultiSelect {
-				title = "Select one or more files"
-			} else {
-				title = "Select a file"
-			}
-		}
+	data := FileBrowserData{Title: config.Title, CurrentPath: startPath, SystemBrowser: config.hasSystemBrowser()}
+	folders, err := recentFolders(nil)
+	if err != nil {
+		slog.Warn("Cannot load recent folders", "error", err)
 	}
-	data := FileBrowserData{
-		Title:              title,
-		CurrentPath:        startPath,
-		QuickAccessFolders: []QuickAccessFolder{},
-		OnlyFolders:        fb.config.OnlyFolders,
+	for _, path := range folders {
+		data.RecentFolders = append(data.RecentFolders, QuickAccessFolder{Name: folderName(path), Path: path})
 	}
 	knownDirs := filesystem.KnownDirectories()
-	for _, k := range klib.MapKeysSorted(knownDirs) {
-		data.QuickAccessFolders = append(data.QuickAccessFolders, QuickAccessFolder{
-			Name: k,
-			Path: knownDirs[k],
-		})
+	for _, name := range klib.MapKeysSorted(knownDirs) {
+		path := knownDirs[name]
+		place := QuickAccessFolder{Name: name, Path: path, Icon: placeIcon(name)}
+		if filepath.Dir(path) == path {
+			data.Drives = append(data.Drives, place)
+		} else {
+			data.QuickAccessFolders = append(data.QuickAccessFolders, place)
+		}
 	}
 	fb.doc, err = markup.DocumentFromHTMLAsset(&fb.uiMan, "editor/ui/overlay/file_browser.go.html",
 		data, map[string]func(*document.Element){
 			"selectQuickAccess": fb.selectQuickAccess,
+			"clearRecent":       fb.clearRecent,
+			"showRecentPath":    fb.showRecentPath,
+			"hideRecentPath":    func(*document.Element) { fb.element("recentPath").UI.Hide() },
 			"upFolder":          fb.upFolder,
 			"back":              fb.back,
 			"forward":           fb.forward,
 			"reload":            fb.reload,
 			"newFolder":         fb.newFolder,
-			"selectEntry":       fb.selectEntry,
+			"systemBrowser":     fb.systemBrowser,
+			"showSystemHint":    func(*document.Element) { fb.doc.SetElementClasses(fb.element("systemHint"), "systemHint", "visible") },
+			"hideSystemHint":    func(*document.Element) { fb.doc.SetElementClasses(fb.element("systemHint"), "systemHint") },
+			"selectEntry":       fb.clickEntry,
 			"openEntry":         fb.openEntry,
 			"confirmSelection":  fb.confirmSelection,
 			"cancel":            fb.cancel,
 			"setPath":           fb.setPath,
+			"editPath":          fb.editPath,
+			"finishEditing":     fb.finishEditing,
+			"sortName":          func(*document.Element) { fb.sortBy(false) },
+			"sortDate":          func(*document.Element) { fb.sortBy(true) },
 		})
 	if err != nil {
 		slog.Error("failed to load the file browser overlay", "error", err)
 		return fb, err
 	}
-	fb.entryListElm, _ = fb.doc.GetElementById("entryList")
-	fb.entryTemplate, _ = fb.doc.GetElementById("entryTemplate")
-	fb.filePath, _ = fb.doc.GetElementById("filePath")
-	fb.entryTemplate.UI.Hide()
+	fb.entryListElm = fb.element("entryList")
+	fb.crumbs = fb.element("crumbs")
+	fb.filePath = fb.element("filePath")
+	if hint := fb.element("recentPath"); hint != nil {
+		hint.UI.Hide()
+	}
+	fb.finishEditing(nil)
+	fb.entryListElm.Children[0].UI.Hide()
+	fb.crumbs.Children[0].UI.Hide()
 	fb.openFolder(data.CurrentPath)
 	updateId := host.Updater.AddUpdate(fb.update)
 	keyCallbackId := host.Window.Keyboard.AddKeyCallback(fb.onKeyboardType)
@@ -184,47 +221,88 @@ func Show(host *engine.Host, config Config) (*FileBrowser, error) {
 
 func (fb *FileBrowser) onKeyboardType(keyId int, keyState hid.KeyState) {
 	defer tracing.NewRegion("FileBrowser.onKeyboardType").End()
-	if keyState != hid.KeyStateDown || fb.uiMan.Group.HasRequests() {
+	if keyState != hid.KeyStateDown && keyState != hid.KeyStatePressedAndReleased || fb.inInputOverlay || fb.editingPath {
 		return
 	}
-	r := fb.uiMan.Host.Window.Keyboard.KeyToRune(keyId)
+	host := fb.uiMan.Host
+	if host.Window.Keyboard.HasCtrlOrMeta() {
+		if keyId == hid.KeyboardKeyL {
+			fb.editPath(nil)
+		}
+		return
+	}
+	if fb.uiMan.Group.HasRequests() {
+		return
+	}
+	r := host.Localization.KeyToRune(&host.Window.Keyboard, keyId)
 	if r == 0 {
 		return
 	}
-	from := 0
+	current := -1
 	if len(fb.selected) > 0 {
-		from = fb.entryListElm.IndexOfChild(fb.selected[len(fb.selected)-1]) + 1
+		// Child zero is the hidden row template.
+		current = max(0, fb.entryListElm.IndexOfChild(fb.selected[len(fb.selected)-1])) - 1
 	}
-	locate := func(start int) bool {
-		for _, c := range fb.entryListElm.Children[start:] {
-			name := c.Children[2].Children[0].UI.ToLabel().Text()
-			if unicode.ToLower([]rune(name)[0]) == unicode.ToLower(r) {
-				fb.selectEntry(c)
-				fb.entryListElm.UIPanel.ScrollToChild(c.UI)
-				return true
-			}
+	if idx := fb.typeAhead(r, current, time.Now()); idx >= 0 {
+		fb.selectAndScroll(fb.entryListElm.Children[idx+1])
+	}
+}
+
+func (fb *FileBrowser) typeAhead(r rune, current int, now time.Time) int {
+	if now.Sub(fb.lastTyped) >= time.Second {
+		fb.typePrefix = ""
+	}
+	fb.lastTyped = now
+	letter := string(unicode.ToLower(r))
+	// Start a new search after the selection, but keep a matching row
+	// selected while the user refines the prefix.
+	start := current + 1
+	if fb.typePrefix != "" {
+		start = max(current, 0)
+	}
+	fb.typePrefix += letter
+	idx := fb.findPrefix(fb.typePrefix, start, true)
+	if idx < 0 && fb.typePrefix != letter && strings.Trim(fb.typePrefix, letter) == "" {
+		// Repeated letters cycle unless they actually begin a name.
+		fb.typePrefix = letter
+		idx = fb.findPrefix(letter, current+1, false)
+	}
+	return idx
+}
+
+func (fb *FileBrowser) findPrefix(prefix string, start int, preferExact bool) int {
+	first := -1
+	for offset := range fb.entries {
+		idx := (start + offset) % len(fb.entries)
+		name := strings.ToLower(fb.entries[idx].name)
+		if !strings.HasPrefix(name, prefix) {
+			continue
 		}
-		return false
+		if !preferExact || name == prefix {
+			return idx
+		}
+		if first < 0 {
+			first = idx
+		}
 	}
-	fb.clearSelection()
-	if !locate(from) && from > 0 {
-		locate(0)
-	}
+	return first
 }
 
 func (fb *FileBrowser) update(float64) {
 	defer tracing.NewRegion("FileBrowser.update").End()
-	if fb.inInputOverlay {
+	if fb.inInputOverlay || fb.editingPath {
 		return
 	}
-	if len(fb.entryListElm.Children) == 0 {
-		return
+	if width := fb.crumbs.UI.Layout().ContentSize().X(); width != fb.trailWidth && width > 0 && fb.currentFolder() != "" {
+		fb.updateTrail()
+		fb.doc.ApplyStyles()
 	}
 	if fb.uiMan.Group.HasRequests() || fb.uiMan.Group.IsFocusedOnInput() {
 		return
 	}
 	kb := &fb.uiMan.Host.Window.Keyboard
 	if kb.KeyDown(hid.KeyboardKeyUp) || kb.KeyDown(hid.KeyboardKeyDown) {
+		fb.typePrefix = ""
 		// We start at 1 because of the template being 0
 		idx := 1
 		if len(fb.entryListElm.Children) <= 1 {
@@ -239,10 +317,7 @@ func (fb *FileBrowser) update(float64) {
 					fb.entryListElm.IndexOfChild(last)+1)
 			}
 		}
-		fb.clearSelection()
-		fb.selectEntry(fb.entryListElm.Children[idx])
-		p := fb.entryListElm.UI.ToPanel()
-		p.ScrollToChild(fb.entryListElm.Children[idx].UI)
+		fb.selectAndScroll(fb.entryListElm.Children[idx])
 	} else if kb.KeyDown(hid.KeyboardKeyEnter) || kb.KeyDown(hid.KeyboardKeyReturn) {
 		if len(fb.selected) == 1 {
 			fb.openEntry(fb.selected[0])
@@ -253,70 +328,301 @@ func (fb *FileBrowser) update(float64) {
 		fb.back(nil)
 	} else if kb.KeyDown(hid.KeyboardKeyRight) {
 		fb.forward(nil)
-	} else if kb.KeyUp(hid.KeyboardKeyEscape) {
+	} else if kb.KeyDown(hid.KeyboardKeyEscape) {
 		fb.cancel(nil)
 	}
 }
 
 func (fb *FileBrowser) Close() {
 	defer tracing.NewRegion("FileBrowser.Close").End()
+	if len(fb.doc.Elements) == 0 {
+		return
+	}
 	fb.doc.Destroy()
+	// A nested system picker pauses this manager, so it may never paint
+	// again to retire the browser's drawings. Shut it down after the
+	// document's destroy callbacks have finished using the host.
+	fb.uiMan.Host.RunNextFrame(fb.uiMan.Shutdown)
+}
+
+func (fb *FileBrowser) element(id string) *document.Element {
+	elm, _ := fb.doc.GetElementById(id)
+	return elm
 }
 
 func (fb *FileBrowser) currentFolder() string {
-	defer tracing.NewRegion("FileBrowser.currentFolder").End()
-	return fb.filePath.UI.ToInput().Text()
+	if fb.historyIdx < 0 {
+		return ""
+	}
+	return fb.history[fb.historyIdx]
 }
 
-func (fb *FileBrowser) openFolder(folder string) {
-	defer tracing.NewRegion("FileBrowser.openFolder").End()
+func (c Config) readFolder(folder string) ([]browserEntry, error) {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
-		slog.Error("failed to read the directory for the file browser", "folder", folder, "error", err)
-		return
+		return nil, err
 	}
-	fb.clearSelection()
-	if fb.historyIdx < 0 || fb.history[fb.historyIdx] != folder {
+	items := make([]browserEntry, 0, len(entries))
+	for _, e := range entries {
+		item := browserEntry{name: e.Name(), dir: e.IsDir(), symlink: e.Type()&os.ModeSymlink != 0}
+		if item.symlink {
+			// Follow the target for classification only. Navigation and selection
+			// keep the link's name and path, including for relative links.
+			target, err := os.Stat(filepath.Join(folder, item.name))
+			if err != nil {
+				continue // Broken, inaccessible or cyclic link.
+			}
+			item.dir = target.IsDir()
+			item.modified = target.ModTime()
+		}
+		if !item.dir && (c.OnlyFolders || !c.matchesFile(item.name)) {
+			continue
+		}
+		if !item.symlink {
+			if info, err := e.Info(); err == nil {
+				item.modified = info.ModTime()
+			}
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func (fb *FileBrowser) openFolder(folder string) bool {
+	defer tracing.NewRegion("FileBrowser.openFolder").End()
+	folder = filepath.Clean(folder)
+	entries, err := fb.config.readFolder(folder)
+	if err != nil {
+		slog.Error("Failed to read directory", "folder", folder, "error", err)
+		fb.showError("Cannot open folder")
+		return false
+	}
+	if fb.currentFolder() != folder {
 		fb.history = append(fb.history[:fb.historyIdx+1], folder)
 		fb.historyIdx++
 	}
-	fb.filePath.UI.ToInput().SetText(folder)
-	for i := len(fb.entryListElm.Children) - 1; i >= 1; i-- {
-		fb.doc.RemoveElement(fb.entryListElm.Children[i])
+	fb.clearSelection()
+	fb.entries = entries
+	fb.updateNavigation()
+	fb.renderEntries()
+	return true
+}
+
+func (fb *FileBrowser) showError(message string) {
+	fb.element("summaryLabel").InnerLabel().SetText(message)
+	fb.element("summaryValue").InnerLabel().SetText("")
+	fb.doc.SetElementDisabled(fb.element("confirm"), true)
+}
+
+func folderName(path string) string {
+	if filepath.Dir(path) == path {
+		return path
 	}
-	filtered := make([]os.DirEntry, 0, len(entries))
-	entries = klib.SortDirEntries(entries)
-	for i := range entries {
-		if !entries[i].IsDir() {
-			if fb.config.OnlyFolders {
-				continue
-			}
-			valid := len(fb.config.ExtFilter) == 0 ||
-				slices.Contains(fb.config.ExtFilter, filepath.Ext(entries[i].Name()))
-			if !valid {
-				continue
-			}
+	return filepath.Base(path)
+}
+
+func folderTrail(folder string) []string {
+	var trail []string
+	for {
+		trail = append(trail, folder)
+		parent := filepath.Dir(folder)
+		if parent == folder {
+			break
 		}
-		filtered = append(filtered, entries[i])
+		folder = parent
 	}
-	elmCopies := fb.doc.DuplicateElementRepeat(fb.entryTemplate, len(filtered))
-	for i := range filtered {
-		entry := elmCopies[i]
-		if filtered[i].IsDir() {
-			entry.Children[1].UI.Hide()
+	slices.Reverse(trail)
+	return trail
+}
+
+// The first child is the hidden template. Batch mutations so we lay out the
+// directory once, even when replacing hundreds of rows.
+func (fb *FileBrowser) resizeList(list *document.Element, count int) []*document.Element {
+	for len(list.Children) > count+1 {
+		fb.doc.RemoveElementWithoutApplyStyles(list.Children[len(list.Children)-1])
+	}
+	if n := count + 1 - len(list.Children); n > 0 {
+		fb.doc.DuplicateElementRepeatWithoutApplyStyles(list.Children[0], n)
+	}
+	return list.Children[1:]
+}
+
+func (fb *FileBrowser) updateTrail() {
+	trail := folderTrail(fb.currentFolder())
+	fb.trailWidth = fb.crumbs.UI.Layout().ContentSize().X()
+	// Collapse whole ancestors, keeping the leaf and its nearest parents
+	// legible. The ellipsis opens the editable, unabridged path.
+	if fb.trailWidth > 0 && len(trail) > 1 {
+		host := fb.uiMan.Host
+		scale := host.UIScale()
+		width := func(name string) matrix.Float {
+			// .crumb has 4px leading padding and 16px for its separator.
+			return matrix.Float(host.FontCache().MeasureString(rendering.FontRegular, name, 12*scale) + 20*scale)
+		}
+		available := fb.trailWidth
+		for i := len(trail) - 1; i >= 0; i-- {
+			cost := width(folderName(trail[i]))
+			if cost > available {
+				start := min(i+1, len(trail)-1)
+				if available < width("…") && start < len(trail)-1 {
+					start++
+				}
+				trail = append([]string{""}, trail[start:]...)
+				break
+			}
+			available -= cost
+		}
+	}
+	for i, crumb := range fb.resizeList(fb.crumbs, len(trail)) {
+		crumb.SetAttribute("data-path", trail[i])
+		name := folderName(trail[i])
+		if trail[i] == "" {
+			name = "…"
+		}
+		crumb.Children[0].InnerLabel().SetText(name)
+		if i == len(trail)-1 {
+			fb.doc.SetElementClassesWithoutApply(crumb, "crumb", "current")
 		} else {
-			entry.Children[0].UI.Hide()
+			fb.doc.SetElementClassesWithoutApply(crumb, "crumb")
 		}
-		entry.SetAttribute("data-path", filepath.Join(fb.currentFolder(), filtered[i].Name()))
-		name := entry.FindElementByTag("span")
-		name.Children[0].UI.ToLabel().SetText(filtered[i].Name())
 	}
-	fb.entryListElm.UI.ToPanel().ResetScroll()
+}
+
+func (fb *FileBrowser) updateNavigation() {
+	folder := fb.currentFolder()
+	fb.updateTrail()
+	var active *document.Element
+	places := slices.Clone(fb.doc.GetElementsByClass("place"))
+	for _, place := range places {
+		p := place.Attribute("data-path")
+		if rel, err := filepath.Rel(p, folder); err == nil && filepath.IsLocal(rel) && (active == nil || len(p) > len(active.Attribute("data-path"))) {
+			active = place
+		}
+		fb.doc.SetElementClassesWithoutApply(place, "place")
+	}
+	if active != nil {
+		fb.doc.SetElementClassesWithoutApply(active, "place", "active")
+	}
+	for id, enabled := range map[string]bool{"up": filepath.Dir(folder) != folder, "back": fb.historyIdx > 0, "forward": fb.historyIdx+1 < len(fb.history)} {
+		classes := []string{"nav", "icon", id}
+		if !enabled {
+			classes = append(classes, "unavailable")
+		}
+		fb.doc.SetElementClassesWithoutApply(fb.element(id), classes...)
+	}
+}
+
+func (fb *FileBrowser) sortBy(date bool) {
+	if fb.byDate == date {
+		fb.descending = !fb.descending
+	} else {
+		fb.byDate = date
+		fb.descending = date
+	}
+	fb.renderEntries()
+	if len(fb.selected) > 0 {
+		fb.entryListElm.UIPanel.ScrollToChild(fb.selected[0].UI)
+	}
+}
+
+func (fb *FileBrowser) renderEntries() {
+	fb.typePrefix = ""
+	selected := make(map[string]bool, len(fb.selected))
+	for _, row := range fb.selected {
+		selected[row.Attribute("data-path")] = true
+	}
+	fb.clearSelection()
+	slices.SortFunc(fb.entries, func(a, b browserEntry) int {
+		if a.dir != b.dir {
+			if a.dir {
+				return -1
+			}
+			return 1
+		}
+		if fb.descending {
+			a, b = b, a
+		}
+		if fb.byDate {
+			if cmp := a.modified.Compare(b.modified); cmp != 0 {
+				return cmp
+			}
+		}
+		return strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name))
+	})
+	arrow := "\ue5d8"
+	if fb.descending {
+		arrow = "\ue5db"
+	}
+	for id, visible := range map[string]bool{"nameOrder": !fb.byDate, "dateOrder": fb.byDate} {
+		e := fb.element(id)
+		e.UI.SetVisibility(visible)
+		e.InnerLabel().SetText(arrow)
+	}
+	empty := fb.element("empty")
+	empty.UI.SetVisibility(len(fb.entries) == 0)
+	empty.InnerLabel().SetText("No matching items")
+	now := time.Now()
+	for i, row := range fb.resizeList(fb.entryListElm, len(fb.entries)) {
+		item := fb.entries[i]
+		path := filepath.Join(fb.currentFolder(), item.name)
+		row.SetAttribute("data-path", path)
+		if item.symlink {
+			row.SetAttribute("data-symlink", "true")
+		} else {
+			row.RemoveAttribute("data-symlink")
+		}
+		glyph := "\ue873"
+		if item.dir {
+			glyph = "\ue2c8"
+			row.SetAttribute("data-dir", "true")
+		} else {
+			row.RemoveAttribute("data-dir")
+		}
+		row.Children[0].InnerLabel().SetText(glyph)
+		row.Children[1].InnerLabel().SetText(item.name)
+		stamp := "—"
+		if !item.modified.IsZero() {
+			stamp = item.modified.Format("Jan 2, 2006")
+			if item.modified.Year() == now.Year() && item.modified.YearDay() == now.YearDay() {
+				stamp = item.modified.Format("Today, 3:04 PM")
+			}
+		}
+		row.Children[2].InnerLabel().SetText(stamp)
+		if selected[path] {
+			fb.doc.SetElementClassesWithoutApply(row, "entry", "selected")
+			fb.selected = append(fb.selected, row)
+		}
+	}
+	if len(fb.selected) == 0 {
+		fb.entryListElm.UIPanel.SetScrollY(0)
+	}
+	fb.updateSummary()
 }
 
 func (fb *FileBrowser) selectQuickAccess(e *document.Element) {
 	defer tracing.NewRegion("FileBrowser.selectQuickAccess").End()
-	fb.openFolder(e.Attribute("data-path"))
+	if path := e.Attribute("data-path"); path != "" {
+		fb.openFolder(path)
+	} else {
+		fb.editPath(e)
+	}
+}
+
+func (fb *FileBrowser) showRecentPath(e *document.Element) {
+	hint := fb.element("recentPath")
+	hint.InnerLabel().SetText(e.Attribute("data-path"))
+	hint.UI.Show()
+}
+
+func (fb *FileBrowser) clearRecent(*document.Element) {
+	if _, err := recentFolders(func([]string) []string { return []string{} }); err != nil {
+		slog.Warn("Cannot clear recent folders", "error", err)
+		return
+	}
+	fb.element("recentPath").UI.Hide()
+	fb.doc.RemoveElementWithoutApplyStyles(fb.element("recentFolders"))
+	fb.updateNavigation()
+	fb.doc.ApplyStyles()
 }
 
 func (fb *FileBrowser) upFolder(*document.Element) {
@@ -327,14 +633,24 @@ func (fb *FileBrowser) upFolder(*document.Element) {
 
 func (fb *FileBrowser) back(*document.Element) {
 	defer tracing.NewRegion("FileBrowser.back").End()
-	fb.historyIdx = max(0, fb.historyIdx-1)
-	fb.openFolder(fb.history[fb.historyIdx])
+	if fb.historyIdx <= 0 {
+		return
+	}
+	fb.historyIdx--
+	if !fb.openFolder(fb.currentFolder()) {
+		fb.historyIdx++
+	}
 }
 
 func (fb *FileBrowser) forward(*document.Element) {
 	defer tracing.NewRegion("FileBrowser.forward").End()
-	fb.historyIdx = min(len(fb.history)-1, fb.historyIdx+1)
-	fb.openFolder(fb.history[fb.historyIdx])
+	if fb.historyIdx+1 >= len(fb.history) {
+		return
+	}
+	fb.historyIdx++
+	if !fb.openFolder(fb.currentFolder()) {
+		fb.historyIdx--
+	}
 }
 
 func (fb *FileBrowser) reload(*document.Element) {
@@ -349,28 +665,32 @@ func (fb *FileBrowser) execReload() {
 
 func (fb *FileBrowser) newFolder(*document.Element) {
 	defer tracing.NewRegion("FileBrowser.newFolder").End()
+	fb.typePrefix = ""
 	fb.uiMan.DisableUpdate()
-	confirm := func(name string) {
+	resume := func() {
 		fb.uiMan.EnableUpdate()
+		fb.uiMan.Host.RunAfterFrames(2, func() { fb.inInputOverlay = false })
+	}
+	confirm := func(name string) {
+		defer resume()
+		if name == "." || !filepath.IsLocal(name) || filepath.Base(name) != name {
+			fb.showError("Invalid folder name")
+			return
+		}
 		path := filepath.Join(fb.currentFolder(), name)
 		err := os.Mkdir(path, os.ModePerm)
 		if err != nil {
 			slog.Error("failed to create the new folder", "path", path, "error", err)
+			fb.showError("Cannot create folder")
 			return
 		}
 		fb.execReload()
-		fb.clearSelection()
-		for _, c := range fb.entryListElm.Children {
-			if name == c.Children[2].Children[0].UI.ToLabel().Text() {
-				fb.selectEntry(c)
+		for _, c := range fb.entryListElm.Children[1:] {
+			if path == c.Attribute("data-path") {
+				fb.selectAndScroll(c)
 				break
 			}
 		}
-		fb.uiMan.Host.RunAfterFrames(2, func() { fb.inInputOverlay = false })
-	}
-	cancel := func() {
-		fb.uiMan.EnableUpdate()
-		fb.uiMan.Host.RunAfterFrames(2, func() { fb.inInputOverlay = false })
 	}
 	fb.inInputOverlay = true
 	input_prompt.Show(fb.uiMan.Host, input_prompt.Config{
@@ -381,7 +701,7 @@ func (fb *FileBrowser) newFolder(*document.Element) {
 		ConfirmText: "Create",
 		CancelText:  "Cancel",
 		OnConfirm:   confirm,
-		OnCancel:    cancel,
+		OnCancel:    resume,
 	})
 }
 
@@ -390,12 +710,24 @@ func (fb *FileBrowser) clearSelection() {
 	for i := range fb.selected {
 		fb.doc.SetElementClassesWithoutApply(fb.selected[i], "entry")
 	}
-	fb.doc.ApplyStyles()
 	fb.selected = klib.WipeSlice(fb.selected)
 }
 
-func (fb *FileBrowser) selectEntry(e *document.Element) {
-	defer tracing.NewRegion("FileBrowser.selectEntry").End()
+func (fb *FileBrowser) addSelection(e *document.Element) {
+	fb.doc.SetElementClassesWithoutApply(e, "entry", "selected")
+	fb.selected = append(fb.selected, e)
+}
+
+func (fb *FileBrowser) selectAndScroll(e *document.Element) {
+	fb.clearSelection()
+	fb.addSelection(e)
+	fb.updateSummary()
+	fb.entryListElm.UIPanel.ScrollToChild(e.UI)
+}
+
+func (fb *FileBrowser) clickEntry(e *document.Element) {
+	defer tracing.NewRegion("FileBrowser.clickEntry").End()
+	fb.typePrefix = ""
 	kb := &fb.uiMan.Host.Window.Keyboard
 	if fb.config.MultiSelect && kb.HasShift() && len(fb.selected) > 0 {
 		from := fb.entryListElm.IndexOfChild(e)
@@ -408,22 +740,19 @@ func (fb *FileBrowser) selectEntry(e *document.Element) {
 		}
 		fb.clearSelection()
 		for i := from; i <= idx; i++ {
-			target := fb.entryListElm.Children[i]
-			fb.doc.SetElementClassesWithoutApply(target, "entry", "selected")
-			fb.selected = append(fb.selected, target)
+			fb.addSelection(fb.entryListElm.Children[i])
 		}
-	} else if kb.HasCtrl() && slices.Contains(fb.selected, e) {
+	} else if kb.HasCtrlOrMeta() && slices.Contains(fb.selected, e) {
 		idx := slices.Index(fb.selected, e)
 		fb.selected = klib.RemoveUnordered(fb.selected, idx)
 		fb.doc.SetElementClassesWithoutApply(e, "entry")
 	} else {
-		if !fb.config.MultiSelect || !kb.HasCtrl() {
+		if !fb.config.MultiSelect || !kb.HasCtrlOrMeta() {
 			fb.clearSelection()
 		}
-		fb.doc.SetElementClassesWithoutApply(e, "entry", "selected")
-		fb.selected = append(fb.selected, e)
+		fb.addSelection(e)
 	}
-	fb.doc.ApplyStyles()
+	fb.updateSummary()
 }
 
 func (fb *FileBrowser) openEntry(e *document.Element) {
@@ -431,9 +760,11 @@ func (fb *FileBrowser) openEntry(e *document.Element) {
 	path := e.Attribute("data-path")
 	if s, err := os.Stat(path); err != nil {
 		slog.Error("unknown path has been selected", "path", path, "error", err)
+		fb.showError("Item unavailable")
 		return
 	} else if s.IsDir() {
 		fb.openFolder(path)
+		return
 	}
 	if fb.config.OnlyFolders {
 		return
@@ -443,11 +774,19 @@ func (fb *FileBrowser) openEntry(e *document.Element) {
 
 func (fb *FileBrowser) confirmSelection(*document.Element) {
 	defer tracing.NewRegion("FileBrowser.confirmSelection").End()
+	if fb.element("confirm").UI.IsDisabled() {
+		return
+	}
 	paths := make([]string, 0, len(fb.selected))
-	for i := range fb.selected {
-		p := fb.selected[i].Attribute("data-path")
-		if fb.config.OnlyFiles {
-			if s, err := os.Stat(p); err != nil || s.IsDir() {
+	for _, row := range fb.selected {
+		p := row.Attribute("data-path")
+		if fb.config.OnlyFiles || row.HasAttribute("data-symlink") {
+			s, err := os.Stat(p)
+			if err != nil || s.IsDir() != row.HasAttribute("data-dir") {
+				fb.showError("Item changed or unavailable")
+				return
+			}
+			if fb.config.OnlyFiles && s.IsDir() {
 				continue
 			}
 		}
@@ -458,7 +797,12 @@ func (fb *FileBrowser) confirmSelection(*document.Element) {
 		return
 	}
 	if len(paths) == 0 && fb.config.OnlyFolders {
-		paths = append(paths, fb.filePath.UI.ToInput().Text())
+		folder := fb.currentFolder()
+		if s, err := os.Stat(folder); err != nil || !s.IsDir() {
+			fb.showError("Folder unavailable")
+			return
+		}
+		paths = append(paths, folder)
 	}
 	if len(paths) == 0 {
 		return
@@ -475,7 +819,69 @@ func (fb *FileBrowser) cancel(*document.Element) {
 	}
 }
 
+func (fb *FileBrowser) updateSummary() {
+	label, value, action := "Selection", "None", "Select"
+	count := 0
+	for _, elm := range fb.selected {
+		if fb.config.OnlyFiles && elm.HasAttribute("data-dir") {
+			continue
+		}
+		count++
+		value = filepath.Base(elm.Attribute("data-path"))
+	}
+	if fb.config.OnlyFolders {
+		action = "Select folder"
+		label = "Selected folder"
+		if count == 0 {
+			label = "Current folder"
+			value = folderName(fb.currentFolder())
+		}
+	} else if fb.config.OnlyFiles {
+		label = "File"
+		action = "Open file"
+	}
+	if count > 1 {
+		label = "Selection"
+		unit := "items"
+		if fb.config.OnlyFiles {
+			unit = "files"
+			action = "Open files"
+		} else if fb.config.OnlyFolders {
+			unit = "folders"
+			action = "Select folders"
+		}
+		value = fmt.Sprintf("%d %s", count, unit)
+	}
+	fb.element("summaryLabel").InnerLabel().SetText(label)
+	fb.element("summaryValue").InnerLabel().SetText(value)
+	confirm := fb.element("confirm")
+	confirm.InnerLabel().SetText(action)
+	fb.doc.SetElementDisabled(confirm, count == 0 && !fb.config.OnlyFolders)
+}
+
+func (fb *FileBrowser) editPath(*document.Element) {
+	fb.typePrefix = ""
+	fb.editingPath = true
+	fb.element("address").UI.Hide()
+	fb.element("refresh").UI.Hide()
+	fb.filePath.UI.Show()
+	input := fb.filePath.UI.ToInput()
+	input.SetTextWithoutEvent(fb.currentFolder())
+	input.Focus()
+	input.SelectAll()
+}
+
+func (fb *FileBrowser) finishEditing(*document.Element) {
+	fb.editingPath = false
+	fb.filePath.UI.Hide()
+	fb.element("address").UI.Show()
+	fb.element("refresh").UI.Show()
+}
+
 func (fb *FileBrowser) setPath(*document.Element) {
-	defer tracing.NewRegion("FileBrowser.setPath").End()
-	fb.openFolder(fb.currentFolder())
+	input := fb.filePath.UI.ToInput()
+	if input.IsFocused() && fb.editingPath {
+		fb.openFolder(input.Text())
+		input.RemoveFocus()
+	}
 }

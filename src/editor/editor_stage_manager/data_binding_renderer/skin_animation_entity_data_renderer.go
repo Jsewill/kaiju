@@ -1,42 +1,15 @@
 /******************************************************************************/
 /* skin_animation_entity_data_renderer.go                                     */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package data_binding_renderer
 
 import (
+	"strings"
+	"weak"
+
 	"kaijuengine.com/editor/codegen/entity_data_binding"
 	"kaijuengine.com/editor/editor_stage_manager"
 	"kaijuengine.com/engine"
@@ -44,13 +17,9 @@ import (
 	"kaijuengine.com/engine_entity_data/engine_entity_data_skin_animation"
 	"kaijuengine.com/framework"
 	"kaijuengine.com/klib"
-	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
 	"kaijuengine.com/rendering"
 	"kaijuengine.com/rendering/loaders/kaiju_mesh"
-	"kaijuengine.com/rendering/loaders/load_result"
-	"strings"
-	"weak"
 )
 
 type skinAnimationGizmo struct {
@@ -136,14 +105,11 @@ func (c *SkinAnimationEntityDataRenderer) bindSkin(host *engine.Host, target *ed
 	meshId := string(data.FieldValueByName("MeshId").(content_id.Mesh))
 	g := c.Skins[target]
 	if len(g.animations) == 0 {
-		if !host.AssetDatabase().Exists(meshId) {
+		meshAsset := kaiju_mesh.ParseMeshRef(meshId).Asset
+		if !host.AssetDatabase().Exists(meshAsset) {
 			return
 		}
-		meshData, err := host.AssetDatabase().Read(meshId)
-		if err != nil {
-			return
-		}
-		km, err := kaiju_mesh.Deserialize(meshData)
+		km, err := kaiju_mesh.ReadMesh(meshId, host)
 		if err != nil {
 			return
 		}
@@ -158,6 +124,9 @@ func (c *SkinAnimationEntityDataRenderer) bindSkin(host *engine.Host, target *ed
 				bone.Id = j.Id
 				bone.Skin = j.Skin
 				bone.Transform.Initialize(host.WorkGroup())
+				bone.Transform.SetLocalPosition(j.Position)
+				bone.Transform.SetRotation(j.Rotation)
+				bone.Transform.SetScale(j.Scale)
 			}
 			for i := range km.Joints {
 				bone := skin.BoneByIndex(i)
@@ -168,9 +137,6 @@ func (c *SkinAnimationEntityDataRenderer) bindSkin(host *engine.Host, target *ed
 				} else {
 					bone.Transform.SetParent(&target.Transform)
 				}
-				bone.Transform.SetLocalPosition(j.Position)
-				bone.Transform.SetRotation(j.Rotation)
-				bone.Transform.SetScale(j.Scale)
 			}
 		}
 		g.animations = km.Animations
@@ -200,27 +166,6 @@ func (c *SkinAnimationEntityDataRenderer) update(deltaTime float64) {
 			continue
 		}
 		v.anim.Update(deltaTime)
-		frame := v.anim.CurrentFrame()
-		for i := range frame.Key.Bones {
-			frame.Bone = &frame.Key.Bones[i]
-			bone := skin.FindBone(int32(frame.Bone.NodeIndex))
-			if bone == nil {
-				continue
-			}
-			nextFrame, ok := v.anim.FindNextFrameForBone(bone.Id, frame.Bone.PathType)
-			if !ok {
-				nextFrame = frame
-				nextFrame.Bone = frame.Bone
-			}
-			data := v.anim.Interpolate(frame, nextFrame)
-			switch frame.Bone.PathType {
-			case load_result.AnimPathTranslation:
-				bone.Transform.SetLocalPosition(matrix.Vec3FromSlice(data[:]))
-			case load_result.AnimPathRotation:
-				bone.Transform.SetRotation(matrix.Quaternion(data).ToEuler())
-			case load_result.AnimPathScale:
-				bone.Transform.SetScale(matrix.Vec3FromSlice(data[:]))
-			}
-		}
+		v.anim.Apply(skin)
 	}
 }

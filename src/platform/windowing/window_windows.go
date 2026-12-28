@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* window_windows.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package windowing
@@ -39,60 +9,154 @@ package windowing
 import (
 	"errors"
 	"image"
-	"image/draw"
-	"kaijuengine.com/platform/hid"
-	"kaijuengine.com/platform/profiler/tracing"
-	"unicode/utf16"
+	"log/slog"
 	"unsafe"
 
-	"golang.design/x/clipboard"
+	"kaijuengine.com/engine/display"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/platform/windowing/internal/win32"
 )
 
-/*
-#cgo LDFLAGS: -lgdi32 -lXInput
-#cgo noescape get_toggle_key_state
-#cgo noescape window_main
-#cgo noescape window_show
-#cgo noescape window_destroy
-#cgo noescape window_cursor_standard
-#cgo noescape window_cursor_ibeam
-#cgo noescape window_dpi
-#cgo noescape screen_width_mm
-#cgo noescape screen_height_mm
-#cgo noescape window_focus
-#cgo noescape window_position
-#cgo noescape window_set_position
-#cgo noescape window_set_size
-#cgo noescape window_remove_border
-#cgo noescape window_add_border
-#cgo noescape window_poll_controller
-#cgo noescape window_poll
-#cgo noescape window_show_cursor
-#cgo noescape window_hide_cursor
-#cgo noescape window_lock_cursor
-#cgo noescape window_unlock_cursor
-#cgo noescape window_set_fullscreen
-#cgo noescape window_set_windowed
-#cgo noescape window_enable_raw_mouse
-#cgo noescape window_disable_raw_mouse
-#cgo noescape window_set_title
-#cgo noescape window_set_cursor_position
-#cgo noescape window_set_icon
+func (w *Window) native() *win32.Window {
+	return win32.FromHandle(uintptr(w.handle))
+}
 
-#include "windowing.h"
-*/
-import "C"
+func (w *Window) createWindow(name string, x, y int, _ any) {
+	create := win32.New
+	if w.hidden {
+		create = win32.NewOffscreen
+	}
+	native, err := create(name, w.width, w.height, x, y)
+	if err != nil {
+		slog.Error("Failed to create Win32 window", "error", err)
+		w.fatalFromNativeAPI = true
+		w.removeFromActiveWindows()
+		return
+	}
+	w.handle = native.Handle()
+	w.instance = native.Instance()
+	w.displayScale = float32(native.DPI()) / 96
+	w.game.limits = func() (display.Size, display.Size) {
+		mw, mh, ww, wh := native.DisplayLimits()
+		return display.Size{Width: mw, Height: mh}, display.Size{Width: ww, Height: wh}
+	}
+	if w.game.configured {
+		_, work := w.game.limits()
+		if work.Valid() {
+			w.fitStartup(work)
+			native.PlaceScaledClient(w.width, w.height, x, y)
+		}
+		c := w.game.Config
+		native.FixedSize = c.Restricted
+		if c.Locked {
+			native.AspectWidth, native.AspectHeight = int32(c.Aspect.Width), int32(c.Aspect.Height)
+		}
+	} else if w.automaticScaling && !w.hidden {
+		width := max(1, int(matrix.Round(w.ScalePixels(float32(w.width)))))
+		height := max(1, int(matrix.Round(w.ScalePixels(float32(w.height)))))
+		native.PlaceScaledClient(width, height, x, y)
+	}
+}
 
-//export goProcessEvents
-func goProcessEvents(goWindow C.uint64_t, events unsafe.Pointer, eventCount C.uint32_t) {
-	goProcessEventsCommon(uint64(goWindow), events, uint32(eventCount))
+func (w *Window) showWindow()             { w.native().Show(w.processWin32Event) }
+func destroyWindow(handle unsafe.Pointer) { win32.FromHandle(uintptr(handle)).Destroy() }
+
+func (w *Window) poll() {
+	defer tracing.NewRegion("Window.poll").End()
+	w.native().Poll()
+}
+
+func (w *Window) processWin32Event(e win32.Event) {
+	switch e.Kind {
+	case win32.Close:
+		w.RequestClose()
+	case win32.Focus:
+		w.becameActive()
+	case win32.Blur:
+		w.becameInactive()
+	case win32.Move:
+		w.processWindowMoveEvent(&WindowMoveEvent{x: e.X, y: e.Y})
+	case win32.DPIChanged:
+		old := w.UIScale()
+		w.displayScale = float32(e.DPI) / 96
+		w.dpmmCache.Store(0)
+		if w.UIScale() != old {
+			if w.hasNative() && !w.isFullScreen && !w.IsMinimized() {
+				if w.game.configured {
+					// Display choices are client pixels. Refit against the new monitor and
+					// use the new frame metrics instead of scaling the two axes separately.
+					if !w.native().Maximized() {
+						_, work := w.displayLimits()
+						if work.Valid() {
+							current := display.Size{Width: w.width, Height: w.height}
+							size := w.game.Config.Launch(work, current, current)
+							w.native().PlaceScaledClient(size.Width, size.Height, int(e.Bounds.Left), int(e.Bounds.Top))
+						}
+					}
+				} else {
+					w.native().SetFrame(e.Bounds)
+				}
+			}
+			w.OnDisplayScaleChanged.Execute()
+		}
+	case win32.Resize:
+		b := e.Bounds
+		w.processWindowResizeEvent(&WindowResizeEvent{
+			width: b.Width, height: b.Height, left: b.Left, top: b.Top, right: b.Right, bottom: b.Bottom,
+		})
+		w.resizedFromNativeAPI = true
+	case win32.MouseMove:
+		if !w.cursorLocked {
+			w.processMouseMoveEvent(&MouseMoveWindowEvent{x: e.X, y: e.Y})
+		}
+	case win32.MouseDelta:
+		if w.cursorLocked && !w.scriptedInput {
+			w.Mouse.SetMoveDelta(float32(e.X), -float32(e.Y))
+		}
+	case win32.Touch:
+		w.directTouch(int64(e.ContactID), e.ContactState, float32(e.X), float32(e.Y))
+	case win32.TouchpadReady:
+		w.Touchpad.SetCapabilities(hid.GestureCapabilities{Available: hid.GesturePan | hid.GesturePinch | hid.GestureMomentum | hid.GestureLifecycle})
+	case win32.Touchpad:
+		g := e.Gesture
+		w.nativeGesture(g, matrix.Vec2{g.Pan[0] / 40, g.Pan[1] / 40})
+	case win32.MouseScroll:
+		if !w.scriptedInput {
+			w.Mouse.SetScroll(w.Mouse.ScrollX+e.DeltaX, w.Mouse.ScrollY+e.DeltaY)
+		}
+	case win32.MouseButton:
+		if !e.Down && !w.cursorLocked && !w.scriptedInput {
+			// The last sampled move can be several pixels short of the drop.
+			w.Mouse.MoveTo(float32(e.X), float32(e.Y), float32(w.width), float32(w.height))
+		}
+		w.processMouseButtonEvent(&MouseButtonWindowEvent{buttonId: e.Button, action: buttonAction(e.Down), x: e.X, y: e.Y})
+	case win32.Key:
+		w.processKeyboardButtonEvent(&KeyboardButtonWindowEvent{buttonId: e.Button, action: buttonAction(e.Down)})
+	case win32.Gamepad:
+		c := e.Gamepad
+		connection := windowEventGamepadConnectionTypeDisconnected
+		if c.Connected {
+			connection = windowEventGamepadConnectionTypeConnected
+		}
+		w.processGamepadStateEvent(&GamepadStateWindowEvent{
+			gamepadId: c.ID, connectionType: connection, buttons: c.Buttons,
+			leftTrigger: c.LeftTrigger, rightTrigger: c.RightTrigger,
+			thumbLX: c.ThumbLX, thumbLY: c.ThumbLY, thumbRX: c.ThumbRX, thumbRY: c.ThumbRY,
+		})
+	}
+}
+
+func buttonAction(down bool) WindowEventButtonType {
+	if down {
+		return windowEventButtonTypeDown
+	}
+	return windowEventButtonTypeUp
 }
 
 func (w *Window) checkToggleKeyState() map[hid.KeyboardKey]bool {
-	mask := C.get_toggle_key_state()
-	caps := (mask & 1) != 0
-	num := (mask & 2) != 0
-	scroll := (mask & 4) != 0
+	caps, num, scroll := win32.ToggleKeys()
 	return map[hid.KeyboardKey]bool{
 		hid.KeyboardKeyCapsLock:   caps,
 		hid.KeyboardKeyNumLock:    num,
@@ -100,174 +164,74 @@ func (w *Window) checkToggleKeyState() map[hid.KeyboardKey]bool {
 	}
 }
 
-func (w *Window) createWindow(windowName string, x, y int, _ any) {
-	windowTitle := utf16.Encode([]rune(windowName))
-	title := (*C.wchar_t)(unsafe.Pointer(&windowTitle[0]))
-	w.lookupId = nextLookupId.Add(1)
-	windowLookup.Store(w.lookupId, w)
-	C.window_main(title, C.int(w.width), C.int(w.height),
-		C.int(x), C.int(y), C.uint64_t(w.lookupId))
+func (w *Window) monitorResolutions() []MonitorResolution {
+	native := w.native().MonitorResolutions()
+	resolutions := make([]MonitorResolution, len(native))
+	for i, r := range native {
+		resolutions[i] = MonitorResolution(r)
+	}
+	return resolutions
 }
 
-func (w *Window) showWindow() {
-	C.window_show(w.handle)
-}
-
-func destroyWindow(handle unsafe.Pointer) {
-	C.window_destroy(handle)
-}
-
-func (w *Window) pollController() {
-	defer tracing.NewRegion("Window.pollController").End()
-	C.window_poll_controller(w.handle)
-}
-
-func (w *Window) pollEvents() {
-	defer tracing.NewRegion("Window.pollEvents").End()
-	C.window_poll(w.handle)
-}
-
-func (w *Window) poll() {
-	w.pollController()
-	w.pollEvents()
-}
-
-func (w *Window) cursorStandard() {
-	C.window_cursor_standard(w.handle)
-}
-
-func (w *Window) cursorIbeam() {
-	C.window_cursor_ibeam(w.handle)
-}
-
-func (w *Window) cursorSizeAll() {
-	C.window_cursor_size_all(w.handle)
-}
-
-func (w *Window) cursorSizeNS() {
-	C.window_cursor_size_ns(w.handle)
-}
-
-func (w *Window) cursorSizeWE() {
-	C.window_cursor_size_we(w.handle)
-}
-
-func (w *Window) copyToClipboard(text string) {
-	clipboard.Write(clipboard.FmtText, []byte(text))
-}
-
-func (w *Window) clipboardContents() string {
-	return string(clipboard.Read(clipboard.FmtText))
-}
-
-func (w *Window) dotsPerMillimeter() float64 {
-	dpi := float64(C.window_dpi(w.handle))
-	return dpi / 25.4
-}
+// errInvalidDPMM is returned when a window, such as a headless one, has no
+// size in millimeters. It is made once, so asking does not allocate.
+var errInvalidDPMM = errors.New("invalid dpmm")
 
 func (w *Window) sizeMM() (int, int, error) {
-	dpi := float64(C.window_dpi(w.handle))
-	mm := dpi / 25.4
-	return int(float64(w.width) * mm), int(float64(w.height) * mm), nil
-}
-
-func (w *Window) screenSizeMM() (int, int, error) {
-	width := int(C.screen_width_mm(w.handle))
-	height := int(C.screen_height_mm(w.handle))
-	var err error
-	if width == -1 {
-		err = errors.New("width: failed to get the device context for HWND")
-	} else if height == -1 {
-		err = errors.New("height: failed to get the device context for HWND")
+	dpmm := w.dotsPerMillimeter()
+	if dpmm <= 0 {
+		return 0, 0, errInvalidDPMM
 	}
-	return width, height, err
-}
-
-func (w *Window) cHandle() unsafe.Pointer   { return w.handle }
-func (w *Window) cInstance() unsafe.Pointer { return w.instance }
-
-func (w *Window) focus() {
-	C.window_focus(w.handle)
-}
-
-func (w *Window) position() (x, y int) {
-	C.window_position(w.handle, (*C.int)(unsafe.Pointer(&x)), (*C.int)(unsafe.Pointer(&y)))
-	return x, y
-}
-
-func (w *Window) setPosition(x, y int) {
-	C.window_set_position(w.handle, C.int(x), C.int(y))
-}
-
-func (w *Window) setSize(width, height int) {
-	C.window_set_size(w.handle, C.int(width), C.int(height))
-}
-
-func (w *Window) removeBorder() {
-	C.window_remove_border(w.handle)
-}
-
-func (w *Window) addBorder() {
-	C.window_add_border(w.handle)
-}
-
-func (w *Window) showCursor() {
-	C.window_show_cursor(w.handle)
-}
-
-func (w *Window) hideCursor() {
-	C.window_hide_cursor(w.handle)
+	return int(float64(w.width) / dpmm), int(float64(w.height) / dpmm), nil
 }
 
 func (w *Window) lockCursor(x, y int) {
-	C.window_lock_cursor(w.handle, C.int(x), C.int(y))
+	w.cursorLocked = true
+	w.native().LockCursor(x, y)
 }
 
 func (w *Window) unlockCursor() {
-	C.window_unlock_cursor(w.handle)
+	w.cursorLocked = false
+	w.native().UnlockCursor()
 }
 
-func (w *Window) setFullscreen() {
-	C.window_set_fullscreen(w.handle)
-}
-
-func (w *Window) setWindowed(width, height int) {
-	C.window_set_windowed(w.handle, C.int(width), C.int(height))
-}
-
-func (w *Window) enableRawMouse() {
-	C.window_enable_raw_mouse(w.handle)
-}
-
-func (w *Window) disableRawMouse() {
-	C.window_disable_raw_mouse(w.handle)
-}
-
-func (w *Window) setTitle(newTitle string) {
-	windowTitle := utf16.Encode(append([]rune(newTitle), []rune("\x00\x00")...))
-	title := (*C.wchar_t)(unsafe.Pointer(&windowTitle[0]))
-	C.window_set_title(w.handle, title)
-}
-
-func (w *Window) setCursorPosition(x, y int) {
-	C.window_set_cursor_position(w.handle, C.int(x), C.int(y))
-}
-
-func (w *Window) setIcon(img image.Image) {
-	bounds := img.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-	rgba := image.NewRGBA(image.Rect(0, 0, width, height))
-	draw.Draw(rgba, rgba.Bounds(), img, bounds.Min, draw.Src)
-	bgra := make([]byte, width*height*4)
-	for i := 0; i < len(rgba.Pix); i += 4 {
-		bgra[i] = rgba.Pix[i+2]
-		bgra[i+1] = rgba.Pix[i+1]
-		bgra[i+2] = rgba.Pix[i]
-		bgra[i+3] = rgba.Pix[i+3]
+func (w *Window) confineCursor()                {}
+func (w *Window) releaseCursor()                {}
+func (w *Window) cHandle() unsafe.Pointer       { return w.handle }
+func (w *Window) cInstance() unsafe.Pointer     { return w.instance }
+func (w *Window) invalidateMonitorCache()       {}
+func (w *Window) getTitleBarMode() TitleBarMode { return w.titleBarMode }
+func (w *Window) setTitleBarMode(mode TitleBarMode) {
+	if !w.hidden {
+		w.native().SetTitleBarMode(int(mode))
 	}
-	C.window_set_icon(w.handle, C.int(width), C.int(height), (*C.uint8_t)(&bgra[0]))
 }
+func (w *Window) cursorStandard()                 { w.native().CursorStandard() }
+func (w *Window) cursorHand()                     { w.native().CursorHand() }
+func (w *Window) cursorIbeam()                    { w.native().CursorIbeam() }
+func (w *Window) cursorSizeAll()                  { w.native().CursorSizeAll() }
+func (w *Window) cursorSizeNS()                   { w.native().CursorSizeNS() }
+func (w *Window) cursorSizeWE()                   { w.native().CursorSizeWE() }
+func (w *Window) copyToClipboard(text string)     { w.native().CopyToClipboard(text) }
+func (w *Window) clipboardContents() string       { return w.native().ClipboardContents() }
+func (w *Window) dotsPerMillimeter() float64      { return w.native().DotsPerMillimeter() }
+func (w *Window) monitorCount() int               { return w.native().MonitorCount() }
+func (w *Window) screenSizeMM() (int, int, error) { return w.native().ScreenSizeMM() }
+func (w *Window) focus()                          { w.native().Focus() }
+func (w *Window) position() (x, y int)            { return w.native().Position() }
+func (w *Window) setPosition(x, y int)            { w.native().SetPosition(x, y) }
+func (w *Window) setSize(width, height int)       { w.native().SetSize(width, height) }
+func (w *Window) removeBorder()                   { w.native().RemoveBorder() }
+func (w *Window) addBorder()                      { w.native().AddBorder() }
+func (w *Window) showCursor()                     { w.native().ShowCursor() }
+func (w *Window) hideCursor()                     { w.native().HideCursor() }
+func (w *Window) setFullscreen()                  { w.native().SetFullscreen() }
+func (w *Window) setWindowed(width, height int)   { w.native().SetWindowed(width, height) }
+func (w *Window) enableRawMouse()                 { w.native().EnableRawMouse() }
+func (w *Window) disableRawMouse()                { w.native().DisableRawMouse() }
+func (w *Window) setTitle(newTitle string)        { w.native().SetTitle(newTitle) }
+func (w *Window) setCursorPosition(x, y int)      { w.native().SetCursorPosition(x, y) }
+func (w *Window) setIcon(img image.Image)         { w.native().SetIcon(img) }
 
 func (w *Window) readApplicationAsset(path string) ([]byte, error) {
 	return []byte{}, errors.New("windows doesn't support application assets")

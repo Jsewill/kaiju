@@ -1,72 +1,43 @@
 /******************************************************************************/
 /* color_picker_overlay.go                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package color_picker
 
 import (
 	"fmt"
+	"log/slog"
+	"math"
+	"strconv"
+	"strings"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
-	"math"
-	"strconv"
-	"strings"
 )
 
 type ColorPicker struct {
-	doc            *document.Document
-	uiMan          ui.Manager
-	r              *document.Element
-	g              *document.Element
-	b              *document.Element
-	hex            *document.Element
-	previewPanel   *document.Element
-	colorHue       *document.Element
-	colorValue     *document.Element
-	hueCursor      *document.Element
-	valueCursor    *document.Element
-	config         Config
-	hue            matrix.Color
-	value          matrix.Color
-	cPanelLastPos  matrix.Vec2
-	lastHuePercent float32
+	doc          *document.Document
+	uiMan        ui.Manager
+	keyCallback  hid.KeyCallbackId
+	r            *document.Element
+	g            *document.Element
+	b            *document.Element
+	hex          *document.Element
+	previewPanel *document.Element
+	colorHue     *document.Element
+	colorValue   *document.Element
+	hueCursor    *document.Element
+	valueCursor  *document.Element
+	config       Config
+	selection    HSV
+	value        matrix.Color8
 }
 
 type HSV struct {
@@ -88,8 +59,7 @@ func Show(host *engine.Host, config Config) (*ColorPicker, error) {
 	var err error
 	p.doc, err = markup.DocumentFromHTMLAsset(&p.uiMan, "editor/ui/overlay/color_picker_overlay.go.html",
 		nil, map[string]func(*document.Element){
-			"dragHueCursor":            p.dragHueCursor,
-			"dragValueCursor":          p.dragValueCursor,
+			"startPick":                p.startPick,
 			"inputChangeUpdatePreview": p.inputChangeUpdatePreview,
 			"clickAccept":              p.clickAccept,
 			"clickCancel":              p.clickCancel,
@@ -108,22 +78,28 @@ func Show(host *engine.Host, config Config) (*ColorPicker, error) {
 	p.previewPanel, _ = p.doc.GetElementById("preview")
 	p.hueCursor.UI.ToPanel().AllowClickThrough()
 	p.valueCursor.UI.ToPanel().AllowClickThrough()
-	p.value = matrix.ColorBlack()
-	rgb := color2rgb(config.Color)
-	p.updateRGBInputs(rgb.R(), rgb.G(), rgb.B())
-	p.hue = matrix.ColorFromColor8(p.rgbFromInputs())
 	p.doc.Clean()
 	p.setPreviewsToColor(config.Color)
-	p.updatePreview()
 	p.updateAllInputs()
+	p.keyCallback = host.Window.Keyboard.AddKeyCallback(func(key int, state hid.KeyState) {
+		if key == hid.KeyboardKeyEscape && (state == hid.KeyStateDown || state == hid.KeyStatePressedAndReleased) {
+			// Closing removes keyboard callbacks, so wait until dispatch finishes.
+			host.RunNextFrame(func() { p.clickCancel(nil) })
+		}
+	})
 	return p, err
 }
 
 func (p *ColorPicker) Close() {
 	defer tracing.NewRegion("ColorPicker.Close").End()
+	if p.doc == nil {
+		return
+	}
 	host := p.uiMan.Host
+	host.Window.Keyboard.RemoveKeyCallback(p.keyCallback)
 	host.Window.CursorStandard()
 	p.doc.Destroy()
+	p.doc = nil
 }
 
 func (p *ColorPicker) rgbFromInputs() matrix.Color8 {
@@ -138,119 +114,46 @@ func (p *ColorPicker) rgbFromInputs() matrix.Color8 {
 	}
 }
 
-func (p *ColorPicker) updateValueColor() {
-	p.colorValue.UI.ToPanel().SetColor(p.hue)
-}
-
-func (p *ColorPicker) updateValuePreviewBox(percentX, percentY float32) {
-	cScale := p.valueCursor.UI.Entity().Transform.WorldScale()
-	wScale := p.colorValue.UI.Entity().Transform.WorldScale()
-	p.valueCursor.UI.Layout().SetOffset(percentX*wScale.X()-(cScale.X()*0.5),
-		percentY*wScale.Y()-(cScale.Y()*0.5))
-	res := matrix.ColorMix(matrix.ColorMix(p.hue, matrix.ColorWhite(), percentX), matrix.ColorBlack(), percentY)
-	p.valueCursor.UI.ToPanel().SetColor(res)
-	rgb := color2rgb(res)
-	p.value = rgb2color(rgb.R(), rgb.G(), rgb.B())
-	p.updateValueColor()
-	p.previewPanel.UI.ToPanel().SetColor(p.value)
-}
-
-func (p *ColorPicker) onSelectedColorValue(pos matrix.Vec2) {
-	wPos := p.colorValue.UI.Entity().Transform.WorldPosition()
-	wScale := p.colorValue.UI.Entity().Transform.WorldScale()
-	left := wPos.X() - wScale.X()*0.5
-	top := wPos.Y() + wScale.Y()*0.5
-	right := wPos.X() + wScale.X()*0.5
-	bottom := wPos.Y() - wScale.Y()*0.5
-	if pos.X() < left {
-		pos.SetX(left)
-	}
-	if pos.Y() > top {
-		pos.SetY(top)
-	}
-	if pos.X() > right {
-		pos.SetX(right)
-	}
-	if pos.Y() < bottom {
-		pos.SetY(bottom)
-	}
-	p.cPanelLastPos = pos
-	diff := matrix.NewVec2(pos.X()-(wPos.X()-wScale.X()*0.5), pos.Y()-(wPos.Y()-wScale.Y()*0.5))
-	percentX := diff.X() / wScale.X()
-	percentY := 1.0 - (diff.Y() / wScale.Y())
-	p.updateValuePreviewBox(percentX, percentY)
-}
-
-func (p *ColorPicker) updateHuePreviewBox(percentX float32) {
-	p.lastHuePercent = percentX
-	wScale := p.colorHue.UI.Entity().Transform.WorldScale()
-	xOffset := percentX * wScale.X()
-	r := float32(0)
-	g := float32(0)
-	b := float32(0)
-	full := float32(0.3333)
-	half := float32(full * 0.5)
-	iFull := float32(1.0 - full)
-	if percentX <= full {
-		if percentX < half {
-			r = 1
-			g = percentX / half
-		} else {
-			r = 1 - (((percentX / full) - 0.5) * 2.0)
-			g = 1
-		}
-	} else if percentX >= iFull {
-		percentX = percentX - iFull
-		if percentX < half {
-			b = 1
-			r = percentX / half
-		} else {
-			b = 1 - (((percentX / full) - 0.5) * 2.0)
-			r = 1
-		}
-	} else {
-		percentX = percentX - full
-		if percentX < half {
-			g = 1
-			b = percentX / half
-		} else {
-			g = 1 - (((percentX / full) - 0.5) * 2.0)
-			b = 1
-		}
-	}
-	p.hue = matrix.NewColor(r, g, b, 1)
-	cPanelSpec, _ := p.doc.GetElementById("cursorHue")
-	cScale := cPanelSpec.UI.Entity().Transform.WorldScale()
-	if xOffset <= cScale.X()*0.5 {
-		xOffset = cScale.X() * 0.5
-	} else if xOffset >= wScale.X()-(cScale.X()*0.5) {
-		xOffset = wScale.X() - (cScale.X() * 0.5)
-	}
-	cPanelSpec.UI.Layout().SetOffsetX(xOffset - (cScale.X() * 0.5))
-	cPanelSpec.UI.ToPanel().SetColor(p.hue)
-	p.onSelectedColorValue(p.cPanelLastPos)
+// hueColor follows the six equal segments of the hue strip.
+func hueColor(degrees float32) matrix.Color {
+	h := degrees / 60
+	return matrix.NewColor(
+		float32(matrix.Clamp(matrix.Abs(h-3)-1, 0, 1)),
+		float32(matrix.Clamp(2-matrix.Abs(h-2), 0, 1)),
+		float32(matrix.Clamp(2-matrix.Abs(h-4), 0, 1)), 1)
 }
 
 func (p *ColorPicker) setPreviewsToColor(color matrix.Color) {
 	hsv := rgb2hsv(color.R(), color.G(), color.B())
-	if hsv.s > 1.0 || (matrix.Approx(color.R(), 1) && matrix.Approx(color.G(), 1) && matrix.Approx(color.B(), 1)) {
-		hsv.s = 0
+	if hsv.s == 0 {
+		// An achromatic value has no hue. Keep the user's place on the strip.
+		hsv.h = p.selection.h
 	}
-	wScale := p.colorValue.UI.Entity().Transform.WorldScale()
-	wPos := p.colorValue.UI.Entity().Transform.WorldPosition()
-	posX := (wPos.X() - wScale.X()*0.5) + (1-hsv.s)*wScale.X()
-	posY := (wPos.Y() - wScale.Y()*0.5) + hsv.v*wScale.Y()
-	p.cPanelLastPos = matrix.NewVec2(posX, posY)
-	p.updateHuePreviewBox(hsv.h / 360)
-	p.updateValuePreviewBox(1-hsv.s, 1-hsv.v)
-	p.previewPanel.UI.ToPanel().SetColor(p.value)
+	p.selection = hsv
+	p.value = color.AsColor8()
+	p.value.SetA(255)
+	p.updatePreview()
+}
+
+func markerOffset(fraction, length, size float32) float32 {
+	return float32(matrix.Clamp(fraction*length-size/2, 0, max(0, length-size)))
 }
 
 func (p *ColorPicker) updatePreview() {
-	defer tracing.NewRegion("ColorPicker.updatePreview").End()
-	p.setPreviewsToColor(p.value)
-	p.previewPanel.UI.ToPanel().SetColor(p.value)
-	p.updateValueColor()
+	hue := hueColor(p.selection.h)
+	strip := p.colorHue.UI.Layout().PixelSize()
+	handle := p.hueCursor.UI.Layout().PixelSize()
+	p.hueCursor.UI.Layout().SetOffsetX(markerOffset(p.selection.h/360, float32(strip.X()), float32(handle.X())))
+	p.hueCursor.UIPanel.SetColor(hue)
+
+	field := p.colorValue.UI.Layout().PixelSize()
+	marker := p.valueCursor.UI.Layout().PixelSize()
+	p.valueCursor.UI.Layout().SetOffset(
+		markerOffset(1-p.selection.s, float32(field.X()), float32(marker.X())),
+		markerOffset(1-p.selection.v, float32(field.Y()), float32(marker.Y())))
+	p.colorValue.UIPanel.SetColor(hue)
+	p.valueCursor.UIPanel.SetColor(p.value.AsColor())
+	p.previewPanel.UIPanel.SetColor(p.value.AsColor())
 }
 
 func (p *ColorPicker) updateRGBInputs(r, g, b uint8) {
@@ -262,62 +165,63 @@ func (p *ColorPicker) updateRGBInputs(r, g, b uint8) {
 
 func (p *ColorPicker) updateHexInput(r, g, b uint8) {
 	defer tracing.NewRegion("ColorPicker.updateHexInput").End()
-	p.hex.UI.ToInput().SetText(rgb2hex(r, g, b))
+	p.hex.UI.ToInput().SetTextWithoutEvent(rgb2hex(r, g, b))
 }
 
 func (p *ColorPicker) updateAllInputs() {
 	defer tracing.NewRegion("ColorPicker.updateAllInputs").End()
-	rgb := color2rgb(p.value)
+	rgb := p.value
 	p.updateRGBInputs(rgb.R(), rgb.G(), rgb.B())
 	p.updateHexInput(rgb.R(), rgb.G(), rgb.B())
 }
 
-func (p *ColorPicker) onSelectedColor(pos matrix.Vec2) {
-	defer tracing.NewRegion("ColorPicker.onSelectedColor").End()
-	wPos := p.colorHue.UI.Entity().Transform.WorldPosition()
-	wScale := p.colorHue.UI.Entity().Transform.WorldScale()
-	diff := matrix.NewVec2(pos.X()-(wPos.X()-wScale.X()*0.5), pos.Y()-(wPos.Y()-wScale.Y()*0.5))
-	percentX := matrix.Clamp(diff.X()/wScale.X(), 0, 1)
-	p.updateHuePreviewBox(percentX)
+func (p *ColorPicker) startPick(e *document.Element) {
+	p.pickColor(e)
+	// Move events stop at the edge. Keep sampling the control that received
+	// the press, even when the cursor crosses the other control.
+	host := p.uiMan.Host
+	var drag func()
+	drag = func() {
+		if p.doc == nil || !e.UI.IsDown() || !host.Window.Cursor.Held() {
+			return
+		}
+		if host.Window.Cursor.Moved() {
+			p.pickColor(e)
+		}
+		host.RunNextFrame(drag)
+	}
+	host.RunNextFrame(drag)
 }
 
-func (p *ColorPicker) dragHueCursor(e *document.Element) {
-	defer tracing.NewRegion("ColorPicker.dragHueCursor").End()
-	if !e.UI.IsDown() {
+func (p *ColorPicker) pickColor(e *document.Element) {
+	pos, ok := e.UI.CursorPositionInBox()
+	if !ok {
 		return
 	}
-	p.onSelectedColor(p.cursorCenteredPosition())
-	p.updateAllInputs()
-	p.previewPanel.UI.ToPanel().SetColor(p.value)
-}
-
-func (p *ColorPicker) dragValueCursor(e *document.Element) {
-	defer tracing.NewRegion("ColorPicker.dragValueCursor").End()
-	if !e.UI.IsDown() {
-		return
+	if e == p.colorHue {
+		p.selection.h = float32(matrix.Clamp(pos.X(), 0, 1) * 360)
+	} else {
+		// The value shader fades from full saturation to white, then down to black.
+		p.selection.s = float32(matrix.Clamp(1-pos.X(), 0, 1))
+		p.selection.v = float32(matrix.Clamp(1-pos.Y(), 0, 1))
 	}
-	p.onSelectedColorValue(p.cursorCenteredPosition())
+	color := matrix.ColorMix(matrix.ColorWhite(), hueColor(p.selection.h), p.selection.s)
+	p.value = matrix.ColorMix(matrix.ColorBlack(), color, p.selection.v).AsColor8()
+	p.updatePreview()
 	p.updateAllInputs()
-	p.previewPanel.UI.ToPanel().SetColor(p.value)
 }
 
 func (p *ColorPicker) clickAccept(*document.Element) {
 	defer tracing.NewRegion("ColorPicker.clickAccept").End()
-	rgb := matrix.Color8{}
-	crgb := color2rgb(p.hue)
-	hexText := rgb2hex(crgb.R(), crgb.G(), crgb.B())
-	hlText := p.hex.UI.ToInput().Text()
-	if hlText != hexText {
-		rgb = hex2rgb(hlText)
-	} else {
-		rgb = p.rgbFromInputs()
-	}
-	p.config.OnAccept(rgb2color(rgb.R(), rgb.G(), rgb.B()))
+	p.config.OnAccept(p.value.AsColor())
 	p.Close()
 }
 
 func (p *ColorPicker) clickCancel(*document.Element) {
 	defer tracing.NewRegion("ColorPicker.clickCancel").End()
+	if p.doc == nil {
+		return
+	}
 	if p.config.OnCancel != nil {
 		p.config.OnCancel()
 	}
@@ -325,19 +229,15 @@ func (p *ColorPicker) clickCancel(*document.Element) {
 }
 
 func (p *ColorPicker) inputChangeUpdatePreview(e *document.Element) {
-	input := e.UI.ToInput()
-	rgb := p.rgbFromInputs()
-	if e.Attribute("id") == "hex" {
-		rgb = hex2rgb(input.Text())
+	var rgb matrix.Color8
+	if e == p.hex {
+		rgb = hex2rgb(e.UI.ToInput().Text())
+		p.updateRGBInputs(rgb.R(), rgb.G(), rgb.B())
+	} else {
+		rgb = p.rgbFromInputs()
+		p.updateHexInput(rgb.R(), rgb.G(), rgb.B())
 	}
-	p.setPreviewsToColor(rgb2color(rgb.R(), rgb.G(), rgb.B()))
-}
-
-func (p *ColorPicker) cursorCenteredPosition() matrix.Vec2 {
-	defer tracing.NewRegion("ColorPicker.cursorCenteredPosition").End()
-	win := p.uiMan.Host.Window
-	cursor := &win.Cursor
-	return cursor.Position().Subtract(matrix.NewVec2(float32(win.Width()/2), float32(win.Height()/2)))
+	p.setPreviewsToColor(rgb.AsColor())
 }
 
 func rgb2hsv(r, g, b float32) HSV {
@@ -412,12 +312,4 @@ func hex2rgb(hex string) matrix.Color8 {
 		uint8(b),
 		0xFF,
 	}
-}
-
-func color2rgb(source matrix.Color) matrix.Color8 {
-	return matrix.Color8FromColor(source)
-}
-
-func rgb2color(r, g, b uint8) matrix.Color {
-	return matrix.ColorFromColor8(matrix.Color8{r, g, b, 0xFF})
 }

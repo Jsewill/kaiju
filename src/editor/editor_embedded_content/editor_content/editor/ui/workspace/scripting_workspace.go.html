@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html data-kaiju-trim-indent>
+<head>
+	<link rel="stylesheet" href="kaiju:theme" />
+	<link rel="stylesheet" href="editor/ui/base.css" />
+	<style>
+		#scripting {
+			position: absolute; top: var(--ed-menu-bar-height); width: 100%;
+			height: calc(100% - var(--ed-menu-bar-height) - var(--ed-status-bar-height));
+			display: flex; background-color: var(--panel);
+		}
+		.scriptColumn { display: flex; flex-direction: column; width: 68%; height: 100%; }
+		#api { width: 32%; border-left: 1px solid var(--line); }
+		.scriptToolbar { gap: 4px; }
+		.scriptTitle { margin-right: 6px; }
+		#status { user-select: text; flex: 1; min-width: 0; color: var(--subtle); font-size: 12px; font-weight: normal; }
+		#scripting button { font-weight: normal; white-space: nowrap; }
+		#scripting textarea {
+			width: 100%; font-size: 13px; font-family: 'JetBrainsMono-Regular';
+			border-radius: 0; padding: 6px 8px;
+		}
+		#script, #toolForm { height: calc(60% - var(--bar)); }
+		#toolForm { width: 100%; }
+		#toolTitle, .toolLabel, .toolHint, #status { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+		#toolTitle { flex: 1; }
+		#toolFields { width: 100%; height: calc(100% - var(--bar)); overflow-y: auto; }
+		.toolField { padding: 0 8px; }
+		.toolLabel { width: 30%; }
+		.toolHint { flex: 1; color: var(--subtle); }
+		#toolFields input[type="text"] { width: 45%; }
+		#toolEmpty { width: 100%; padding: 8px; color: var(--subtle); }
+		#result { height: calc(40% - var(--bar)); }
+		#reference { flex: 1; min-height: 0; }
+		@media (max-width: 930px) {
+			.scriptColumn { width: 100%; }
+			#api { display: none; }
+		}
+		@media (max-width: 640px) {
+			#scriptHeading { display: none; }
+			.scriptToolbar { padding: 0 4px; gap: 2px; overflow-x: auto; }
+			#scripting button { padding: 0 4px; }
+		}
+	</style>
+</head>
+<body>
+	<div id="scripting">
+		<div class="scriptColumn">
+			<div class="edPanelTitle scriptToolbar">
+				<span class="scriptTitle" id="scriptHeading">Lua</span>
+				<button id="run" class="primary" onclick="runScript">Run</button>
+				<button id="preview" onclick="previewScript">Preview</button>
+				<button id="cancel" onclick="cancelScript">Cancel</button>
+				<button id="record" onclick="recordScript">Record</button>
+				<button id="saveExtension" onclick="saveExtension" title="Record and stop to save a Lua tool for all projects">Save as Extension</button>
+				<button id="previous" onclick="previousScript">Previous</button>
+				<button id="next" onclick="nextScript">Next</button>
+				<button id="copyScript" onclick="copyScript">Copy</button>
+			</div>
+			<textarea id="script" placeholder="Enter Lua here"></textarea>
+			<div id="toolForm">
+				<div class="edPanelTitle scriptToolbar">
+					<span id="toolTitle" class="scriptTitle">Tool</span>
+					<button id="editTool" onclick="editTool">Edit Lua</button>
+					<button id="closeTool" onclick="closeTool">Close</button>
+				</div>
+				<div id="toolFields">
+					<div id="toolEmpty">This tool has no parameters. Choose Preview or Run.</div>
+					<div id="toolField" class="propertyRow toolField">
+						<label class="toolLabel">Parameter</label>
+						<input type="text" />
+						<input type="checkbox" />
+						<span class="toolHint">Type</span>
+					</div>
+				</div>
+			</div>
+			<div class="edPanelTitle scriptToolbar">
+				<span class="scriptTitle">Output</span>
+				<span id="status">Ready</span>
+				<button id="review" onclick="review">Review</button>
+				<button id="previousVariation" onclick="previousVariation">Prev</button>
+				<button id="nextVariation" onclick="nextVariation">Next</button>
+				<button id="accept" onclick="accept">Accept</button>
+				<button id="discard" onclick="discard">Discard</button>
+				<button onclick="copyResult">Copy</button>
+			</div>
+			<textarea id="result" placeholder="Print output and return values appear here"></textarea>
+		</div>
+		<div id="api" class="scriptColumn">
+			<div class="edPanelTitle scriptToolbar"><span class="scriptTitle">API reference</span></div>
+			<div class="edSearch inset">
+				<input id="search" type="text" placeholder="Search functions and examples" onchange="searchHelp" />
+				<span class="icon">&#xE8B6;</span>
+			</div>
+			<textarea id="reference"></textarea>
+		</div>
+	</div>
+</body>
+</html>

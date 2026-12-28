@@ -1,145 +1,248 @@
 /******************************************************************************/
 /* physics_system.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package engine
 
 import (
-	"kaijuengine.com/engine/physics"
-	"kaijuengine.com/klib"
+	"slices"
+
+	"kaijuengine.com/box3d"
+	"kaijuengine.com/engine/systems/events"
 	"kaijuengine.com/matrix"
-	"kaijuengine.com/platform/concurrent"
-	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
-	"sync"
 )
 
+// PhysicsVector and PhysicsRotation convert engine-space values at the Box3D boundary.
+func PhysicsVector(v matrix.Vec3) box3d.Vec3 {
+	return box3d.Vec3{X: float32(v.X()), Y: float32(v.Y()), Z: float32(v.Z())}
+}
+
+func PhysicsRotation(degrees matrix.Vec3) box3d.Quat {
+	q := matrix.QuaternionFromEuler(degrees)
+	return box3d.Quat{V: box3d.Vec3{X: float32(q.X()), Y: float32(q.Y()), Z: float32(q.Z())}, S: float32(q.W())}
+}
+
 type StagePhysicsEntry struct {
-	Entity *Entity
-	Body   *physics.RigidBody
+	Entity       *Entity
+	Body         box3d.BodyId
+	lastPose     box3d.WorldTransform
+	destroyEvent events.Id
+	synced       uint64
 }
 
 type StagePhysics struct {
-	world    *physics.World
-	entities []StagePhysicsEntry
+	world    box3d.WorldId
+	ground   box3d.BodyId
+	joints   map[box3d.JointId]*Entity
+	bodies   map[box3d.BodyId]*StagePhysicsEntry
+	entities map[*Entity]*StagePhysicsEntry
+	ordered  []*StagePhysicsEntry
+	frame    uint64
+	FixedClock
+	hostDriven bool
 }
 
-func (pe *StagePhysicsEntry) updateTransform() {
-	b := pe.Body
-	t := &pe.Entity.Transform
-	t.SetPosition(b.Position())
-	t.SetRotation(b.Rotation().ToEuler())
-}
+func (p *StagePhysics) IsActive() bool       { return box3d.WorldIsValid(p.world) }
+func (p *StagePhysics) World() box3d.WorldId { return p.world }
 
-func (p *StagePhysics) IsActive() bool        { return p.world != nil }
-func (p *StagePhysics) World() *physics.World { return p.world }
-
-func (p *StagePhysics) FindCollision(hit physics.CollisionHit) (*StagePhysicsEntry, bool) {
-	defer tracing.NewRegion("StagePhysics.FindCollision").End()
-	if !hit.IsValid() {
-		return nil, false
-	}
-	obj := hit.Object()
-	for i := range p.entities {
-		if p.entities[i].Body.IsCollisionObject(obj) {
-			return &p.entities[i], true
-		}
-	}
-	return nil, false
-}
+// WorldAnchor returns the fixed body used for joints attached to the world.
+func (p *StagePhysics) WorldAnchor() box3d.BodyId { return p.ground }
 
 func (p *StagePhysics) Start() {
-	defer tracing.NewRegion("StagePhysics.StagePhysics").End()
-	if p.world != nil {
-		slog.Error("Stage physics has already started, can not start again")
+	if p.IsActive() {
 		return
 	}
-	broadphase := physics.NewBroadphaseInterface()
-	collisionConfig := physics.NewDefaultCollisionConfiguration()
-	dispatcher := physics.NewCollisionDispatcher(collisionConfig)
-	solver := physics.NewSequentialImpulseConstraintSolver()
-	p.world = physics.NewDiscreteDynamicsWorld(dispatcher, broadphase, solver, collisionConfig)
-	p.world.SetGravity(matrix.NewVec3(0, -9.81, 0))
+	if p.world != box3d.NullWorldId {
+		p.Destroy()
+	}
+	p.ensureStepConfig()
+	def := box3d.DefaultWorldDef()
+	def.Gravity.Y = -9.81
+	p.world = box3d.CreateWorld(&def)
+	body := box3d.DefaultBodyDef()
+	p.ground = box3d.CreateBody(p.world, &body)
+	p.joints = make(map[box3d.JointId]*Entity)
+	p.bodies = make(map[box3d.BodyId]*StagePhysicsEntry)
+	p.entities = make(map[*Entity]*StagePhysicsEntry)
 }
 
 func (p *StagePhysics) Destroy() {
-	defer tracing.NewRegion("StagePhysics.Destroy").End()
-	for i := range p.entities {
-		p.world.RemoveRigidBody(p.entities[i].Body)
+	for _, entry := range p.entities {
+		entry.Entity.OnDestroy.Remove(entry.destroyEvent)
 	}
-	p.entities = klib.WipeSlice(p.entities)
-	p.world = nil
+	if p.IsActive() {
+		box3d.DestroyWorld(p.world)
+	}
+	p.world = box3d.NullWorldId
+	p.ground = box3d.NullBodyId
+	p.pruneJoints()
+	p.joints = nil
+	p.ordered = nil
+	p.entities = nil
+	p.bodies = nil
+	if !p.hostDriven {
+		p.accumulatedTime = 0
+	}
 }
 
-func (p *StagePhysics) AddEntity(entity *Entity, body *physics.RigidBody) {
-	defer tracing.NewRegion("StagePhysics.AddEntity").End()
-	p.entities = append(p.entities, StagePhysicsEntry{
-		Entity: entity,
-		Body:   body,
-	})
-	p.world.AddRigidBody(body)
-	entity.OnDestroy.Add(func() {
-		cIdx := -1
-		for i := range p.entities {
-			if p.entities[i].Entity == entity {
-				cIdx = i
-				break
-			}
+const PhysicsJointNamedData = "PhysicsJoint"
+
+// TrackJoint associates an authored native joint with its owner for game code.
+func (p *StagePhysics) TrackJoint(owner *Entity, id box3d.JointId) {
+	if owner != nil && box3d.JointIsValid(id) && box3d.JointGetWorld(id) == p.world {
+		if _, found := p.joints[id]; found {
+			return
 		}
-		if cIdx != -1 {
-			p.entities = klib.RemoveUnordered(p.entities, cIdx)
-			p.world.RemoveRigidBody(body)
-		}
-	})
+		owner.AddNamedData(PhysicsJointNamedData, id)
+		p.joints[id] = owner
+	}
 }
 
-func (p *StagePhysics) Update(threads *concurrent.Threads, deltaTime float64) {
-	defer tracing.NewRegion("StagePhysics.Update").End()
-	p.world.StepSimulation(float32(deltaTime))
-	wg := sync.WaitGroup{}
-	works := []func(threadId int){}
-	for i := range p.entities {
-		if p.entities[i].Body.IsStatic() {
+func (p *StagePhysics) pruneJoints() {
+	for id, e := range p.joints {
+		if !p.IsActive() || !box3d.JointIsValid(id) {
+			e.RemoveNamedData(PhysicsJointNamedData, id)
+			delete(p.joints, id)
+		}
+	}
+}
+
+func (p *StagePhysics) FindBody(id box3d.BodyId) (*StagePhysicsEntry, bool) {
+	entry := p.bodies[id]
+	if entry == nil || !p.IsActive() || !box3d.BodyIsValid(id) {
+		return nil, false
+	}
+	return entry, true
+}
+
+func (p *StagePhysics) FindHit(hit box3d.RayResult) (*StagePhysicsEntry, bool) {
+	if !hit.Hit || !box3d.ShapeIsValid(hit.ShapeId) {
+		return nil, false
+	}
+	return p.FindBody(box3d.ShapeGetBody(hit.ShapeId))
+}
+
+func (p *StagePhysics) FindEntity(e *Entity) (*StagePhysicsEntry, bool) {
+	entry := p.entities[e]
+	if entry == nil {
+		return nil, false
+	}
+	return p.FindBody(entry.Body)
+}
+
+func (p *StagePhysics) RigidBody(e *Entity) (box3d.BodyId, bool) {
+	if entry, ok := p.FindEntity(e); ok {
+		return entry.Body, true
+	}
+	return box3d.NullBodyId, false
+}
+
+// AddEntity creates a native body at the entity's world transform.
+func (p *StagePhysics) AddEntity(e *Entity, def box3d.BodyDef) *StagePhysicsEntry {
+	if !p.IsActive() || e == nil {
+		return nil
+	}
+	if old := p.entities[e]; old != nil {
+		if box3d.BodyIsValid(old.Body) {
+			return nil
+		}
+		p.RemoveEntity(e)
+	}
+	def.Position = PhysicsVector(e.Transform.WorldPosition())
+	def.Rotation = PhysicsRotation(e.Transform.WorldRotation())
+	id := box3d.CreateBody(p.world, &def)
+	if !box3d.BodyIsValid(id) {
+		return nil
+	}
+	entry := &StagePhysicsEntry{Entity: e, Body: id, lastPose: box3d.WorldTransform{P: def.Position, Q: def.Rotation}}
+	entry.destroyEvent = e.OnDestroy.Add(func() { p.detach(entry) })
+	p.entities[e] = entry
+	p.bodies[id] = entry
+	p.ordered = append(p.ordered, entry)
+	return entry
+}
+
+func (p *StagePhysics) detach(entry *StagePhysicsEntry) {
+	if p.entities[entry.Entity] != entry {
+		return
+	}
+	idx := slices.Index(p.ordered, entry)
+	p.ordered = slices.Delete(p.ordered, idx, idx+1)
+	delete(p.entities, entry.Entity)
+	delete(p.bodies, entry.Body)
+	if p.IsActive() && box3d.BodyIsValid(entry.Body) {
+		box3d.DestroyBody(entry.Body)
+	}
+	p.pruneJoints()
+}
+
+func (p *StagePhysics) RemoveEntity(e *Entity) {
+	if entry := p.entities[e]; entry != nil {
+		e.OnDestroy.Remove(entry.destroyEvent)
+		p.detach(entry)
+	}
+}
+
+func (entry *StagePhysicsEntry) syncToBody() {
+	t := &entry.Entity.Transform
+	pose := box3d.WorldTransform{P: PhysicsVector(t.WorldPosition()), Q: PhysicsRotation(t.WorldRotation())}
+	if pose != entry.lastPose || box3d.BodyGetType(entry.Body) == box3d.KinematicBody && pose != box3d.BodyGetTransform(entry.Body) {
+		box3d.BodySetTransform(entry.Body, pose.P, pose.Q)
+	}
+	entry.lastPose = pose
+}
+
+// Write parent poses first even if the bodies were registered in a different order.
+func (p *StagePhysics) syncToEntity(entry *StagePhysicsEntry) {
+	if entry.synced == p.frame {
+		return
+	}
+	entry.synced = p.frame
+	if box3d.BodyGetType(entry.Body) != box3d.DynamicBody {
+		return
+	}
+	for parent := entry.Entity.Parent; parent != nil; parent = parent.Parent {
+		if ancestor := p.entities[parent]; ancestor != nil {
+			p.syncToEntity(ancestor)
+		}
+	}
+	pose := box3d.BodyGetTransform(entry.Body)
+	q := pose.Q
+	entry.Entity.Transform.SetWorldPosition(matrix.NewVec3(pose.P.X, pose.P.Y, pose.P.Z))
+	entry.Entity.Transform.SetWorldRotation(matrix.NewQuaternion(matrix.Float(q.S), matrix.Float(q.V.X), matrix.Float(q.V.Y), matrix.Float(q.V.Z)).ToEuler())
+}
+
+func (p *StagePhysics) Update(deltaTime float64) {
+	if !p.IsActive() {
+		return
+	}
+	step, ticks := p.advance(deltaTime)
+	p.step(step, ticks)
+}
+
+// step synchronizes transforms even on a frame with no fixed ticks so that
+// ray casts and other scene queries see authored changes immediately.
+func (p *StagePhysics) step(step float64, ticks int) {
+	p.frame++
+	p.pruneJoints()
+	// Native broad-phase updates follow registration order for reproducible stepping.
+	for i := 0; i < len(p.ordered); {
+		entry := p.ordered[i]
+		if !box3d.BodyIsValid(entry.Body) {
+			p.RemoveEntity(entry.Entity)
 			continue
 		}
-		wg.Add(1)
-		works = append(works, func(threadId int) {
-			p.entities[i].updateTransform()
-			wg.Done()
-		})
+		i++
+		if box3d.BodyGetType(entry.Body) != box3d.DynamicBody {
+			entry.syncToBody()
+		}
 	}
-	threads.AddWork(works)
-	wg.Wait()
+	for range ticks {
+		box3d.WorldStep(p.world, float32(step), 4)
+	}
+	for _, entry := range p.ordered {
+		p.syncToEntity(entry)
+	}
 }

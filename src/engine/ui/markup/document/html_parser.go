@@ -1,60 +1,40 @@
 /******************************************************************************/
 /* html_parser.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package document
 
 import (
 	"html/template"
-	"kaijuengine.com/debug"
-	"kaijuengine.com/engine"
-	"kaijuengine.com/engine/systems/events"
-	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/rules"
-	"kaijuengine.com/engine/ui/markup/elements"
-	"kaijuengine.com/klib"
-	"kaijuengine.com/matrix"
-	"kaijuengine.com/platform/profiler/tracing"
-	"kaijuengine.com/rendering"
 	"log/slog"
+	"path"
 	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"weak"
+
+	xhtml "golang.org/x/net/html"
+	"kaijuengine.com/debug"
+	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/assets"
+	"kaijuengine.com/engine/systems/events"
+	"kaijuengine.com/engine/ui"
+	"kaijuengine.com/engine/ui/markup/css/style"
+	"kaijuengine.com/engine/ui/markup/css/syntax"
+	"kaijuengine.com/engine/ui/markup/elements"
+	"kaijuengine.com/klib"
+	"kaijuengine.com/lua"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/hid"
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/platform/windowing"
+	"kaijuengine.com/rendering"
+	"kaijuengine.com/rendering/textures"
 )
 
 type TemplateIndexedAny struct {
@@ -84,58 +64,144 @@ var funcMap = template.FuncMap{
 	},
 }
 
-//var Debug = struct {
-//	ReloadStylesEvent events.Event
-//}{}
+type htmlInputType int
+
+const (
+	htmlInputTypeText htmlInputType = iota
+	htmlInputTypeCheckbox
+	htmlInputTypeEmail
+	htmlInputTypeSlider
+	htmlInputTypeNumber
+	htmlInputTypePassword
+	htmlInputTypePhone
+	htmlInputTypeDatetime
+)
+
+func classifyHTMLInputType(rawType string) htmlInputType {
+	switch strings.ToLower(strings.TrimSpace(rawType)) {
+	case "checkbox", "radio":
+		return htmlInputTypeCheckbox
+	case "email":
+		return htmlInputTypeEmail
+	case "slider", "range":
+		return htmlInputTypeSlider
+	case "number":
+		return htmlInputTypeNumber
+	case "password":
+		return htmlInputTypePassword
+	case "tel":
+		return htmlInputTypePhone
+	case "datetime", "datetime-local", "date", "time":
+		return htmlInputTypeDatetime
+	default:
+		// unknown input types default to text
+		return htmlInputTypeText
+	}
+}
 
 type Document struct {
-	host             weak.Pointer[engine.Host]
-	Elements         []*Element
-	TopElements      []*Element
-	HeadElements     []*Element
-	onWindowResizeId events.Id
-	groups           map[string][]*Element
-	ids              map[string]*Element
-	classElements    map[string][]*Element
-	tagElements      map[string][]*Element
-	style            rules.StyleSheet
-	stylizer         Stylizer
-	// TODO:  Should this be here?
-	firstInput *ui.Input
-	lastInput  *ui.Input
-	funcMap    map[string]func(*Element)
+	// StandardsMode enables HTML intrinsic sizes for unstyled native controls.
+	StandardsMode bool
+	// OnNavigate lets the host handle same-window links to another document.
+	// Fragment links are resolved by the document itself.
+	OnNavigate func(href string)
+	host       weak.Pointer[engine.Host]
+	// uiMan is a STRONG reference to the manager that owns this document's UI
+	// elements. The manager's update is registered with only a weak self-ref and
+	// is torn down by runtime.AddCleanup when the manager is GC'd, and elements
+	// hold the manager weakly too. A dedicated manager (e.g. a floating overlay's
+	// NewContext manager) therefore has no strong owner once its builder returns
+	// and would be collected mid-use — its update stops (the overlay never
+	// renders) and element.man goes nil (nil-deref on input). Keeping it alive as
+	// long as the document lives ties the manager's lifetime to the widget; it is
+	// released on Destroy (doc cleared) so the manager is then cleaned up.
+	uiMan *ui.Manager
+	// DOM parent links are weak. Keep html and head alive for rem, inherited
+	// cursor state, and selectors that walk above the rendered body.
+	domRoot           *Element
+	Elements          []*Element
+	TopElements       []*Element
+	HeadElements      []*Element
+	onWindowResizeId  events.Id
+	onScaleId         events.Id
+	groups            map[string][]*Element
+	ids               map[string]*Element
+	idsMutex          sync.RWMutex
+	classElements     map[string][]*Element
+	tagElements       map[string][]*Element
+	style             style.StyleSheet
+	stylizer          Stylizer
+	stylesStale       bool         // a style-affecting change wasn't applied, so the next restyle covers everything
+	ruleSets          ruleSetCache // shares computed styles between elements
+	firstFocusElement *ui.UI
+	lastFocusElement  *ui.UI
+	fragmentStart     weak.Pointer[Element] // sequential focus starting point after following a fragment
+	modal             *Element
+	defaultSummaries  map[*Element]*Element
+	backdrop          *Element
+	restoreFocus      *ui.UI
+	motion            documentMotion
+	motionEvents      cssEventRegistry
+	motionDestroyed   bool
+	animationTime     float64
+	animationFrozen   bool
+	StyleTrace        func(style.Rule, error)
+	cursorCache       map[string]*windowing.CSSCursor
+	keyboardCallback  hid.KeyCallbackId
+	keyboardBound     bool
+	navigationPaused  bool
+	pointerFocus      bool
+	funcMap           map[string]func(*Element)
+	// scriptVM is the Lua VM scoped to this document. It is lazily created the
+	// first time a <script> element is encountered and is closed by Destroy.
+	// basePath is the directory of the originating HTML file, used to resolve
+	// relative <script src="..."> paths against the asset database.
+	scriptVM          *lua.State
+	scriptElementRefs map[*Element]int
+	scriptElements    []*Element
+	basePath          string
 	//Debug      struct {
 	//	ReloadEventId events.Id
 	//}
 }
 
-func (d *Document) SetupStyle(style rules.StyleSheet, host *engine.Host, stylizer Stylizer) {
+func (d *Document) SetupStyle(style style.StyleSheet, host *engine.Host, stylizer Stylizer) {
+	previous := d.host.Value()
+	if previous != nil && previous != host && previous.Window != nil {
+		previous.Window.OnResize.Remove(d.onWindowResizeId)
+		previous.Window.OnDisplayScaleChanged.Remove(d.onScaleId)
+	}
 	d.style = style
 	d.stylizer = stylizer
 	d.host = weak.Make(host)
-	d.stylizer.ApplyStyles(d.style, d)
+	d.ApplyStyles()
+	if previous == host && d.onWindowResizeId != 0 {
+		return
+	}
 	wd := weak.Make(d)
-	d.onWindowResizeId = host.Window.OnResize.Add(func() {
+	reflow := func() {
 		sd := wd.Value()
-		h := sd.host.Value()
-		if sd != nil && h != nil {
-			h.RunOnMainThread(sd.ApplyStyles)
+		if sd != nil && sd.host.Value() != nil {
+			sd.host.Value().RunOnMainThread(sd.ApplyStyles)
 		}
-	})
+	}
+	d.onWindowResizeId = host.Window.OnResize.Add(reflow)
+	d.onScaleId = host.Window.OnDisplayScaleChanged.Add(reflow)
 	type documentCleanup struct {
-		host weak.Pointer[engine.Host]
-		eid  events.Id
+		host         weak.Pointer[engine.Host]
+		eid, scaleID events.Id
 	}
 	runtime.AddCleanup(d, func(dc documentCleanup) {
 		h := dc.host.Value()
 		if h != nil && h.Window != nil {
 			h.Window.OnResize.Remove(dc.eid)
+			h.Window.OnDisplayScaleChanged.Remove(dc.scaleID)
 		}
-	}, documentCleanup{d.host, d.onWindowResizeId})
+	}, documentCleanup{d.host, d.onWindowResizeId, d.onScaleId})
 }
 
 func (h *Document) GetElementById(id string) (*Element, bool) {
-	if e, ok := h.ids[id]; ok {
+	if e, ok := h.readId(id); ok {
 		return e, ok
 	} else {
 		return nil, ok
@@ -204,6 +270,8 @@ func (h *Document) recacheElementTags() {
 }
 
 func (h *Document) recacheElementIds() {
+	h.idsMutex.Lock()
+	defer h.idsMutex.Unlock()
 	clear(h.ids)
 	for i := range h.Elements {
 		e := h.Elements[i]
@@ -245,6 +313,10 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 	if e.IsSelectOption() {
 		return
 	}
+	// <script> tags are interpreted as Lua and should not produce UI panels.
+	if e.IsScript() {
+		return
+	}
 	appendElement := func(uiElm *ui.UI, panel *ui.Panel) *Element {
 		e.UI = uiElm
 		e.UIPanel = panel
@@ -253,22 +325,35 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 		return e
 	}
 	if e.IsText() {
-		txt := strings.TrimSpace(e.Data)
-		txt = strings.ReplaceAll(txt, "\r", "")
-		txt = strings.ReplaceAll(txt, "\n", " ")
-		txt = strings.ReplaceAll(txt, "\t", " ")
-		txt = klib.ReplaceStringRecursive(txt, "  ", " ")
+		txt := CollapseHTMLWhitespace(e.Data)
 		label := uiMan.Add().ToLabel()
 		label.Init(txt)
 		label.SetJustify(rendering.FontJustifyLeft)
-		label.SetBaseline(rendering.FontBaselineTop)
+		label.SetBaseline(rendering.FontBaselineLineBox)
 		label.SetBGColor(matrix.ColorTransparent())
+		if parent := e.Parent.Value(); parent != nil && parent.IsButton() && parent.UI != nil {
+			label.Base().Layout().Stylizer = ui.StretchCenterStylizer{
+				BasicStylizer: ui.BasicStylizer{Parent: weak.Make(parent.UI)},
+			}
+			label.SetJustify(rendering.FontJustifyCenter)
+			label.SetBaseline(rendering.FontBaselineLineBox)
+		}
 		appendElement(label.Base(), nil)
 	} else if tag, ok := elements.ElementMap[strings.ToLower(e.Data)]; ok {
 		panel := uiMan.Add().ToPanel()
 		host := uiMan.Host
-		if e.IsImage() {
-			src := e.Attribute("src")
+		if e.inlineSVG != "" {
+			tex, err := ui.InlineSVGTexture(host, e.inlineSVG)
+			if err != nil {
+				slog.Error("inline SVG", "error", err)
+				panel.Init(nil, ui.ElementTypePanel)
+			} else {
+				panel.Base().ToImage().Init(tex)
+				panel.DontFitContent()
+				panel.Base().Layout().Scale(float32(tex.Width), float32(tex.Height))
+			}
+		} else if e.IsImage() {
+			src := d.assetPath(d.basePath, e.Attribute("src"))
 			var tex *rendering.Texture
 			var err error
 			var spriteJSON string
@@ -281,7 +366,7 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 					slog.Error("failed to find the JSON for the sprite sheet", "png", pngSrc, "json", jsonSrc)
 					return
 				}
-				if tex, err = host.TextureCache().Texture(pngSrc, rendering.TextureFilterLinear); err != nil {
+				if tex, err = host.TextureCache().Texture(pngSrc, textures.TextureFilterLinear); err != nil {
 					slog.Error("failed to read the sprite sheet PNG file", "png", pngSrc, "error", err)
 					return
 				}
@@ -291,11 +376,12 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 				}
 				assets.Cache(jsonSrc, []byte(spriteJSON))
 			} else {
-				tex, err = host.TextureCache().Texture(src, rendering.TextureFilterLinear)
+				tex, err = host.TextureCache().Texture(src, textures.TextureFilterLinear)
 			}
+			missing := err != nil
 			if err != nil {
 				slog.Error(err.Error())
-				return
+				tex, _ = host.TextureCache().Texture(assets.TextureSquare, textures.TextureFilterLinear)
 			}
 			img := panel.Base().ToImage()
 			if strings.HasSuffix(src, ".gif") {
@@ -305,62 +391,81 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 				img.Init(tex)
 			}
 			panel = (*ui.Panel)(img)
+			if missing {
+				panel.SetColor(matrix.ColorMagenta())
+			}
 		} else if e.IsInput() {
-			inputType := e.Attribute("type")
-			switch inputType {
-			case "checkbox":
+			initTextInput := func(inputType ui.InputType) {
+				input := panel.Base().ToInput()
+				input.Init(e.Attribute("placeholder"))
+				input.SetType(inputType)
+				input.SetInputMode(e.Attribute("inputmode"))
+				input.SetRequired(e.HasAttribute("required"))
+				input.SetTextWithoutEvent(e.Attribute("value"))
+				d.linkFocusableElement(input.Base())
+			}
+			switch classifyHTMLInputType(e.Attribute("type")) {
+			case htmlInputTypeCheckbox:
 				cb := panel.Base().ToCheckbox()
 				cb.Init()
-				if e.Attribute("checked") != "" {
-					cb.SetCheckedWithoutEvent(true)
-				}
-			case "slider":
+				cb.SetRadio(strings.EqualFold(e.Attribute("type"), "radio"))
+				cb.SetCheckedWithoutEvent(e.HasAttribute("checked"))
+				cb.SetDisabled(e.HasAttribute("disabled"))
+				panel.SetOverflow(ui.OverflowVisible)
+			case htmlInputTypeSlider:
 				slider := panel.Base().ToSlider()
 				slider.Init()
 				panel.DontFitContent()
-				if a := e.Attribute("value"); a != "" {
-					if f, err := strconv.ParseFloat(a, 32); err == nil {
-						slider.SetValueWithoutEvent(float32(f))
-					}
-				}
-			case "text", "number":
-				input := panel.Base().ToInput()
-				input.Init(e.Attribute("placeholder"))
-				input.SetTextWithoutEvent(e.Attribute("value"))
-				if d.firstInput == nil {
-					d.firstInput = input
-				}
-				if d.lastInput != nil {
-					d.lastInput.SetNextFocusedInput(input)
-				}
-				d.lastInput = input
-				input.SetNextFocusedInput(d.firstInput)
+				slider.SetValueWithoutEvent(e.sliderInitialValue())
+				slider.SetDisabled(e.HasAttribute("disabled"))
+				panel.SetOverflow(ui.OverflowVisible)
+			case htmlInputTypeNumber:
+				initTextInput(ui.InputTypeNumber)
+			case htmlInputTypeEmail:
+				initTextInput(ui.InputTypeEmail)
+			case htmlInputTypePassword:
+				initTextInput(ui.InputTypePassword)
+			case htmlInputTypePhone:
+				initTextInput(ui.InputTypePhone)
+			case htmlInputTypeDatetime:
+				initTextInput(ui.InputTypeDatetime)
+			default:
+				initTextInput(ui.InputTypeText)
 			}
-			panel.SetOverflow(ui.OverflowVisible)
+		} else if e.IsTextArea() {
+			textarea := panel.Base().ToTextArea()
+			textarea.Init(e.Attribute("placeholder"))
+			textarea.SetRequired(e.HasAttribute("required"))
+			textarea.SetTextWithoutEvent(e.textAreaInitialValue())
+			textarea.SetDisabled(e.HasAttribute("disabled"))
+			d.linkFocusableElement(textarea.Base())
 		} else if e.IsSelect() {
 			sel := panel.Base().ToSelect()
-			sel.Init("", []ui.SelectOption{})
-			selectStartValue := ""
-			if a := e.Attribute("value"); a != "" {
-				selectStartValue = a
+			options, selected := selectOptions(e)
+			sel.Init("", options)
+			sel.PickOptionWithoutEvent(selected)
+			sel.SetDisabled(e.HasAttribute("disabled"))
+		} else if e.IsProgress() {
+			// <progress> renders as a read-only progress bar. The value is
+			// normalized against max (HTML default max is 1) and the fill is
+			// driven by game code through ProgressBar.SetValue.
+			bar := panel.Base().ToProgressBar()
+			var tex *rendering.Texture
+			if host.HasRenderer() {
+				tex, _ = host.TextureCache().Texture(assets.TextureSquare, textures.TextureFilterLinear)
 			}
-			slices.SortStableFunc(e.Children, func(a, b *Element) int {
-				return klib.StringValueCompare(a.Attribute("value"), b.Attribute("value"))
-			})
-			for i := range e.Children {
-				child := e.Children[i]
-				if child.IsSelectOption() {
-					childText := ""
-					if len(child.Children) > 0 {
-						childText = child.Children[0].Data
-					}
-					val := child.Attribute("value")
-					sel.AddOption(childText, val)
-					if val == selectStartValue {
-						sel.PickOptionWithoutEvent(i)
-					} else if val == "" && childText == selectStartValue {
-						sel.PickOptionWithoutEvent(i)
-					}
+			bar.Init(tex, tex)
+			panel.DontFitContent()
+			panel.SetOverflow(ui.OverflowVisible)
+			max := float32(1)
+			if a := e.Attribute("max"); a != "" {
+				if f, err := strconv.ParseFloat(a, 32); err == nil && f > 0 {
+					max = float32(f)
+				}
+			}
+			if a := e.Attribute("value"); a != "" {
+				if f, err := strconv.ParseFloat(a, 32); err == nil {
+					bar.SetValue(float32(f) / max)
 				}
 			}
 		} else {
@@ -368,13 +473,16 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 			panel.SetOverflow(ui.OverflowVisible)
 		}
 		entry := appendElement(panel.Base(), panel)
-		for i := range e.Children {
-			d.createUIElement(uiMan, e.Children[i], panel)
+		syncElementDisabledState(entry)
+		if !e.IsTextArea() && e.inlineSVG == "" {
+			for i := range e.Children {
+				d.createUIElement(uiMan, e.Children[i], panel)
+			}
 		}
 		id := e.Attribute("id")
 		group := e.Attribute("group")
 		if len(id) > 0 {
-			d.ids[id] = entry
+			d.setId(id, entry)
 			panel.Base().Entity().SetName(id)
 		} else {
 			panel.Base().Entity().SetName(e.Attribute("name"))
@@ -397,6 +505,74 @@ func (d *Document) createUIElement(uiMan *ui.Manager, e *Element, parent *ui.Pan
 	}
 }
 
+func (e *Element) textAreaInitialValue() string {
+	if e.HasAttribute("value") {
+		return e.Attribute("value")
+	}
+	return strings.ReplaceAll(e.textContent(), "\r", "")
+}
+
+func (e *Element) sliderInitialValue() float32 {
+	v, err := strconv.ParseFloat(e.Attribute("value"), 32)
+	if err != nil {
+		return 0
+	}
+	return float32(v)
+}
+
+func (e *Element) textContent() string {
+	sb := strings.Builder{}
+	var collect func(target *Element)
+	collect = func(target *Element) {
+		if target.Type == xhtml.TextNode {
+			sb.WriteString(target.Data)
+			return
+		}
+		for i := range target.Children {
+			collect(target.Children[i])
+		}
+	}
+	collect(e)
+	return sb.String()
+}
+
+func (d *Document) linkFocusableElement(next *ui.UI) {
+	if d.keyboardBound || next == nil {
+		return
+	}
+	if d.firstFocusElement == nil {
+		d.firstFocusElement = next
+	}
+	if d.lastFocusElement != nil {
+		setNextFocusableElement(d.lastFocusElement, next)
+	}
+	d.lastFocusElement = next
+	setNextFocusableElement(d.lastFocusElement, d.firstFocusElement)
+}
+
+func setNextFocusableElement(current, next *ui.UI) {
+	if current == nil {
+		return
+	}
+	switch current.Type() {
+	case ui.ElementTypeInput:
+		current.ToInput().SetNextFocusedElement(next)
+	case ui.ElementTypeTextArea:
+		current.ToTextArea().SetNextFocusedElement(next)
+	}
+}
+
+func elementSupportsDisabled(elm *Element) bool {
+	return elm != nil && (elm.IsInput() || elm.IsButton() || elm.IsSelect() || elm.IsTextArea())
+}
+
+func syncElementDisabledState(elm *Element) {
+	if !elementSupportsDisabled(elm) || elm.UI == nil {
+		return
+	}
+	elm.UI.SetDisabled(elm.HasAttribute("disabled"))
+}
+
 func (d *Document) tagElement(elm *Element, tag string) {
 	if m, ok := d.tagElements[tag]; ok {
 		d.tagElements[tag] = append(m, elm)
@@ -414,24 +590,19 @@ func (d *Document) setupBody(h *Element, uiMan *ui.Manager) *Element {
 	bodyPanel.Base().Clean()
 	body.UI = bodyPanel.Base()
 	body.UIPanel = bodyPanel
-	d.Elements = append(d.Elements, body)
-	d.tagElements["body"] = []*Element{body}
-	bodyClasses := body.ClassList()
-	for _, c := range bodyClasses {
-		if len(c) == 0 {
-			continue
-		}
-		if m, ok := d.classElements[c]; ok {
-			d.classElements[c] = append(m, body)
-		} else {
-			d.classElements[c] = []*Element{body}
-		}
-	}
+	d.indexElement(body)
 	return body
 }
 
 func DocumentFromHTMLString(uiMan *ui.Manager, htmlStr string, withData any, funcMap map[string]func(*Element)) *Document {
+	return DocumentFromHTMLStringWithMode(uiMan, htmlStr, "", withData, funcMap, false)
+}
+
+// DocumentFromHTMLStringWithMode applies the document mode when binding native elements.
+func DocumentFromHTMLStringWithMode(uiMan *ui.Manager, htmlStr, basePath string, withData any, funcMap map[string]func(*Element), standard bool) *Document {
 	parsed := &Document{
+		StandardsMode: standard,
+		uiMan:         uiMan,
 		Elements:      make([]*Element, 0),
 		groups:        map[string][]*Element{},
 		ids:           map[string]*Element{},
@@ -439,13 +610,16 @@ func DocumentFromHTMLString(uiMan *ui.Manager, htmlStr string, withData any, fun
 		tagElements:   map[string][]*Element{},
 		HeadElements:  make([]*Element, 0),
 		funcMap:       funcMap,
+		basePath:      basePath,
 	}
 	transformed, err := TransformHTML(htmlStr, withData)
 	if err != nil {
 		slog.Error("failed to parse the html file", "error", err)
 		return parsed
 	}
+	parsed.StandardsMode = standard || hasHTML5Doctype(transformed)
 	h := NewHTML(transformed)
+	parsed.domRoot = h
 	body := parsed.setupBody(h, uiMan)
 	bodyPanel := body.UIPanel
 	bodyPanel.Base().Entity().SetName("htmlBody")
@@ -458,6 +632,7 @@ func DocumentFromHTMLString(uiMan *ui.Manager, htmlStr string, withData any, fun
 	}
 	for i := range parsed.Elements {
 		setupEvents(parsed.Elements[i], parsed.funcMap)
+		parsed.bindControl(parsed.Elements[i])
 	}
 	for _, elm := range h.Children[len(h.Children)-1].Children {
 		if elm.Data == "head" {
@@ -466,6 +641,7 @@ func DocumentFromHTMLString(uiMan *ui.Manager, htmlStr string, withData any, fun
 			}
 		}
 	}
+	parsed.runScripts(h.FindElementsByTag("script"))
 	return parsed
 }
 
@@ -478,25 +654,51 @@ func (d *Document) IsActive() bool {
 }
 
 func (d *Document) Activate() {
-	for i := range d.Elements {
-		d.Elements[i].UI.Entity().Activate()
+	for _, e := range d.Elements {
+		e.UI.SetDocumentHidden(false)
+	}
+	if d.backdrop != nil {
+		d.backdrop.UI.SetDocumentHidden(false)
 	}
 }
 
 func (d *Document) Deactivate() {
-	for i := range d.Elements {
-		d.Elements[i].UI.Entity().Deactivate()
+	// Suspend the body and any detached roots (such as modal dialogs).
+	// Activating every child directly would override its local visibility.
+	for i, e := range d.Elements {
+		if i == 0 || e.UI.Entity().Parent == nil {
+			e.UI.SetDocumentHidden(true)
+		}
+	}
+	if d.backdrop != nil {
+		d.backdrop.UI.SetDocumentHidden(true)
 	}
 }
 
 func (d *Document) Destroy() {
+	if d.motionDestroyed {
+		return
+	}
+	if host := d.host.Value(); host != nil && host.Window != nil {
+		host.Window.OnResize.Remove(d.onWindowResizeId)
+		host.Window.OnDisplayScaleChanged.Remove(d.onScaleId)
+	}
+	if d.keyboardBound {
+		d.uiMan.Host.Window.Keyboard.RemoveKeyCallback(d.keyboardCallback)
+	}
+	if d.modal != nil {
+		d.CloseDialog(d.modal)
+	}
+	d.destroyMotion()
 	for _, e := range d.TopElements {
 		if e.Parent.Value() != nil {
 			for i, c := range e.Parent.Value().Children {
 				if c == e {
 					parent := e.Parent.Value()
 					parent.Children = slices.Delete(parent.Children, i, i+1)
-					parent.UI.SetDirty(ui.DirtyTypeLayout)
+					if parent.UI != nil {
+						parent.UI.SetDirty(ui.DirtyTypeLayout)
+					}
 					break
 				}
 			}
@@ -504,14 +706,97 @@ func (d *Document) Destroy() {
 	}
 	if host := d.host.Value(); host != nil {
 		for _, e := range d.Elements {
-			host.DestroyEntity(e.UI.Entity())
+			if e.UI != nil {
+				if e.UI.IsType(ui.ElementTypeSelect) {
+					host.DestroyEntity(e.UI.ToSelect().OptionsPanel().Base().Entity())
+				}
+				host.DestroyEntity(e.UI.Entity())
+			}
 		}
 	}
+	if d.scriptVM != nil {
+		d.scriptVM.Close()
+		d.scriptVM = nil
+	}
 	clear(d.funcMap)
-	*d = Document{}
-	//if build.Debug {
-	//	Debug.ReloadStylesEvent.Remove(d.Debug.ReloadEventId)
-	//}
+	*d = Document{motionDestroyed: true}
+}
+
+// runScripts executes the Lua source of each <script> element against a Lua VM
+// scoped to this document. The VM is created lazily the first time a script is
+// encountered, so documents without scripts pay no setup cost. Inline script
+// content is run verbatim; <script src="..."> content is read from the asset
+// database relative to the document's basePath. Execution errors are logged and
+// the remaining scripts still run so the document builds.
+func (d *Document) runScripts(scripts []*Element) {
+	if len(scripts) == 0 {
+		return
+	}
+	if d.scriptVM == nil {
+		vm, err := newDocumentVM()
+		if err != nil {
+			slog.Error("failed to create the document lua VM", "error", err)
+			return
+		}
+		d.scriptVM = vm
+		// Expose the document Element tree to Lua (document + Element globals).
+		// Registered once, immediately after the VM is created and before any
+		// <script> runs, so inline and src-backed scripts can query the DOM.
+		d.registerDOMBindings()
+	}
+	for _, script := range scripts {
+		if script == nil || !script.IsScript() {
+			continue
+		}
+		src := script.Attribute("src")
+		code := ""
+		name := "@script"
+		if src != "" {
+			resolved := resolveScriptSrc(d.basePath, src)
+			if resolved == "" {
+				slog.Error("failed to resolve script src", "src", src, "basePath", d.basePath)
+				continue
+			}
+			var err error
+			code, err = d.uiMan.Host.AssetDatabase().ReadText(resolved)
+			if err != nil {
+				slog.Error("failed to read script src", "src", src, "path", resolved, "error", err)
+				continue
+			}
+			name = "@" + resolved
+		} else {
+			code = script.textContent()
+		}
+		if err := lua.DoStringNamed(d.scriptVM, code, name); err != nil {
+			slog.Error("failed to execute document script", "script", name, "error", err)
+		}
+	}
+}
+
+// resolveScriptSrc resolves a <script src="..."> path relative to the
+// document's basePath (the path of the originating HTML file). It mirrors the
+// include-path rules used by markup's kaiju-include expansion: absolute roots
+// and "editor/"-prefixed paths are kept as-is (leading slash stripped), and
+// relative paths are joined to the directory containing the HTML file. A
+// relative path with an empty basePath cannot be resolved and returns "".
+func resolveScriptSrc(basePath, src string) string {
+	// Detect URL/root prefixes before cleaning: path.Clean mangles "://" by
+	// collapsing the double slash into a single one.
+	if strings.Contains(src, "://") {
+		return src
+	}
+	src = filepathToSlash(path.Clean(src))
+	if strings.HasPrefix(src, "/") || strings.HasPrefix(src, "editor/") {
+		return strings.TrimPrefix(src, "/")
+	}
+	if basePath == "" {
+		return ""
+	}
+	return path.Clean(path.Join(path.Dir(filepathToSlash(basePath)), src))
+}
+
+func filepathToSlash(p string) string {
+	return strings.ReplaceAll(p, "\\", "/")
 }
 
 func (d *Document) MarkDirty() {
@@ -527,9 +812,11 @@ func (d *Document) Clean() {
 }
 
 func (d *Document) indexElement(elm *Element) {
+	d.bindControl(elm)
 	d.Elements = append(d.Elements, elm)
+	d.stylesStale = true
 	if id := elm.Attribute("id"); id != "" {
-		d.ids[id] = elm
+		d.setId(id, elm)
 	}
 	if group := elm.Attribute("group"); group != "" {
 		d.groups[group] = append(d.groups[group], elm)
@@ -550,13 +837,20 @@ func (d *Document) indexElement(elm *Element) {
 }
 
 func (d *Document) removeIndexedElement(elm *Element) {
+	d.stylesStale = true
+	elm.Stylizer.ReleaseStyle()
+	delete(d.defaultSummaries, elm)
+	for _, source := range d.Elements {
+		delete(source.dependents, elm)
+	}
+	elm.doc = weak.Pointer[Document]{}
 	for i, e := range d.Elements {
 		if e == elm {
 			d.Elements = klib.RemoveUnordered(d.Elements, i)
 			break
 		}
 	}
-	delete(d.ids, elm.Attribute("id"))
+	d.removeId(elm.Attribute("id"))
 	if group := elm.Attribute("group"); group != "" {
 		for i := range d.groups[group] {
 			if d.groups[group][i] == elm {
@@ -616,22 +910,34 @@ func (d *Document) AddChildElement(parent *Element, elm *Element) {
 // 6. Applies all document styles to reflect changes
 func (d *Document) RemoveElement(elm *Element) {
 	d.RemoveElementWithoutApplyStyles(elm)
-	d.stylizer.ApplyStyles(d.style, d)
+	d.ApplyStyles()
 }
 
 func (d *Document) RemoveElementWithoutApplyStyles(elm *Element) {
+	for _, g := range elm.Generated {
+		if g != nil {
+			g.Stylizer.ReleaseStyle()
+		}
+	}
+	for _, g := range elm.progressParts {
+		if g != nil {
+			g.Stylizer.ReleaseStyle()
+		}
+	}
 	for i := len(elm.Children) - 1; i >= 0; i-- {
 		d.RemoveElementWithoutApplyStyles(elm.Children[i])
 	}
 	if elm.Parent.Value() != nil {
 		for i, c := range elm.Parent.Value().Children {
 			if c == elm {
-				if host := d.host.Value(); host != nil {
+				if host := d.host.Value(); host != nil && c.UI != nil {
 					host.DestroyEntity(c.UI.Entity())
 				}
 				parent := elm.Parent.Value()
 				parent.Children = slices.Delete(parent.Children, i, i+1)
-				parent.UI.SetDirty(ui.DirtyTypeLayout)
+				if parent.UI != nil {
+					parent.UI.SetDirty(ui.DirtyTypeLayout)
+				}
 				break
 			}
 		}
@@ -640,9 +946,9 @@ func (d *Document) RemoveElementWithoutApplyStyles(elm *Element) {
 }
 
 // SetElementClassesWithoutApply updates the class list of the given element
-// without applying styles. It removes the element from its previous class
-// lists, sets the new classes, and updates the document's classElements map
-// to reflect the new class assignments.
+// without applying styles or dirtying live UI. It removes the element from its
+// previous class lists, sets the new classes, and updates the document's
+// classElements map. Call ApplyStyles after batching changes.
 //
 // Parameters:
 //   - elm: pointer to the Element whose classes will be updated
@@ -655,11 +961,33 @@ func (d *Document) RemoveElementWithoutApplyStyles(elm *Element) {
 // 4. Sets the new class list on the element
 // 5. Adds element to the appropriate class lists in classElements map
 func (d *Document) SetElementClassesWithoutApply(elm *Element, classes ...string) {
+	if before, changed := d.updateElementClasses(elm, classes); changed {
+		d.deferRestyle(d.style.ClassChangeScope(before, classes))
+	}
+}
+
+// SetElementClasses updates the class list of the given element and restyles
+// the elements the change can affect (see restyle).
+//
+// Parameters:
+//   - elm: pointer to the Element whose classes will be updated
+//   - classes: variadic string parameters representing the new class names
+func (d *Document) SetElementClasses(elm *Element, classes ...string) {
+	scope := style.ScopeNone
+	if before, changed := d.updateElementClasses(elm, classes); changed {
+		scope = d.style.ClassChangeScope(before, classes)
+	}
+	d.restyle(elm, scope)
+}
+
+// updateElementClasses sorts classes, gives them to elm and updates the
+// class index, unless elm already has them. It returns the classes elm had.
+func (d *Document) updateElementClasses(elm *Element, classes []string) (before []string, changed bool) {
 	elmClasses := elm.ClassList()
 	sort.Strings(classes)
 	sort.Strings(elmClasses)
 	if klib.SlicesAreTheSame(classes, elmClasses) {
-		return
+		return elmClasses, false
 	}
 	for i := range elmClasses {
 		elms := d.classElements[elmClasses[i]]
@@ -668,7 +996,7 @@ func (d *Document) SetElementClassesWithoutApply(elm *Element, classes ...string
 			d.classElements[elmClasses[i]] = slices.Delete(elms, target, target+1)
 		}
 	}
-	elm.SetClasses(classes...)
+	elm.setClasses(classes)
 	for _, c := range classes {
 		if len(c) == 0 {
 			continue
@@ -679,27 +1007,89 @@ func (d *Document) SetElementClassesWithoutApply(elm *Element, classes ...string
 			d.classElements[c] = []*Element{elm}
 		}
 	}
-	elm.UI.SetDirty(ui.DirtyTypeLayout)
+	return elmClasses, true
 }
 
-// SetElementClasses updates the class list of the given element and applies
-// style changes to the entire document. It calls SetElementClassesWithoutApply
-// to update classes, then applies all styles in the document.
-//
-// Parameters:
-//   - elm: pointer to the Element whose classes will be updated
-//   - classes: variadic string parameters representing the new class names
-func (d *Document) SetElementClasses(elm *Element, classes ...string) {
-	d.SetElementClassesWithoutApply(elm, classes...)
-	elm.UI.Layout().ClearStyles()
-	d.stylizer.ApplyStyles(d.style, d)
+// SetElementStylePropertyWithoutApply adds or overwrites a single inline CSS
+// property on the given element without applying styles or dirtying live UI.
+// This is useful when changing several runtime style values before calling
+// ApplyStyles once.
+func (d *Document) SetElementStylePropertyWithoutApply(elm *Element, property, value string) {
+	if d.updateElementStyleProperty(elm, property, value) {
+		d.deferRestyle(d.ownAttributeChangeScope("style"))
+	}
+}
+
+// SetElementStyleProperty adds or overwrites a single inline CSS property on
+// the given element and restyles the elements the change can affect.
+func (d *Document) SetElementStyleProperty(elm *Element, property, value string) {
+	scope := style.ScopeNone
+	if d.updateElementStyleProperty(elm, property, value) {
+		scope = d.ownAttributeChangeScope("style")
+	}
+	d.restyle(elm, scope)
+}
+
+// updateElementStyleProperty sets one inline declaration on elm and reports
+// whether its style attribute changed.
+func (d *Document) updateElementStyleProperty(elm *Element, property, value string) bool {
+	property = strings.TrimSpace(property)
+	value = strings.TrimSpace(value)
+	value = strings.TrimSuffix(value, ";")
+	value = strings.TrimSpace(value)
+	if property == "" {
+		return false
+	}
+	next := setInlineStyleProperty(elm.Attribute("style"), property, value)
+	if next == elm.Attribute("style") {
+		return false
+	}
+	elm.setAttribute("style", next)
+	return true
+}
+
+func (d *Document) SetElementDisabled(elm *Element, disabled bool) {
+	if elm == nil || !elementSupportsDisabled(elm) {
+		return
+	}
+	scope := style.ScopeNone
+	if elm.HasAttribute("disabled") != disabled {
+		scope = d.ownAttributeChangeScope("disabled")
+	}
+	if disabled {
+		elm.setAttribute("disabled", "")
+	} else {
+		elm.removeAttribute("disabled")
+	}
+	syncElementDisabledState(elm)
+	if d.stylizer != nil {
+		d.restyle(elm, scope)
+	}
+}
+
+func setInlineStyleProperty(style, property, value string) string {
+	return syntax.SetDeclaration(style, property, value)
 }
 
 // ApplyStyles will go through and apply styles to all elements within the
 // document. This is typically used after [SetElementClassesWithoutApply]. The
 // typical flow is to call [SetElementClassesWithoutApply] in a loop to change
 // styles of many elements at the same time, then apply styles after.
-func (d *Document) ApplyStyles() { d.stylizer.ApplyStyles(d.style, d) }
+func (d *Document) ApplyStyles() {
+	d.stylesStale = false
+	d.stylizer.ApplyStyles(d.style, d)
+}
+
+// ApplySubtreeStyles rematches a local change, including descendant selectors
+// and inherited styles. Use ApplyStyles if siblings or ancestors can also match.
+func (d *Document) ApplySubtreeStyles(root *Element) {
+	z, ok := d.stylizer.(elementStylizer)
+	if !ok {
+		d.ApplyStyles()
+		return
+	}
+	d.applyTreeStyles(z, root)
+}
 
 // DuplicateElement will create a duplicate of a given element, nesting it under
 // the same parent as the given element (at the end). If you wish to just
@@ -707,7 +1097,7 @@ func (d *Document) ApplyStyles() { d.stylizer.ApplyStyles(d.style, d) }
 // Element.Clone followed by an Insert function instead
 func (d *Document) DuplicateElement(elm *Element) *Element {
 	cpy := d.DuplicateElementWithoutApplyStyles(elm)
-	d.stylizer.ApplyStyles(d.style, d)
+	d.ApplyStyles()
 	return cpy
 }
 
@@ -721,18 +1111,26 @@ func (d *Document) DuplicateElementWithoutApplyStyles(elm *Element) *Element {
 }
 
 func (d *Document) SetupInputTabIndexs() {
-	var lastInput *ui.Input
+	// Document navigation already handles Tab. Linking the inputs as well
+	// would move focus twice for a single keypress.
+	if d.keyboardBound {
+		return
+	}
+	var firstInput *ui.UI
+	var lastInput *ui.UI
 	var setupTabs func(e *Element)
 	setupTabs = func(e *Element) {
 		if e.UI == nil || e.IsText() {
 			return
 		}
-		if e.UI.IsType(ui.ElementTypeInput) {
-			input := e.UI.ToInput()
-			if lastInput != nil {
-				lastInput.SetNextFocusedInput(input)
+		if e.UI.IsType(ui.ElementTypeInput) || e.UI.IsType(ui.ElementTypeTextArea) {
+			if firstInput == nil {
+				firstInput = e.UI
 			}
-			lastInput = input
+			if lastInput != nil {
+				setNextFocusableElement(lastInput, e.UI)
+			}
+			lastInput = e.UI
 		} else {
 			for _, c := range e.Children {
 				setupTabs(c)
@@ -741,6 +1139,9 @@ func (d *Document) SetupInputTabIndexs() {
 	}
 	for _, h := range d.TopElements {
 		setupTabs(h)
+	}
+	if lastInput != nil {
+		setNextFocusableElement(lastInput, firstInput)
 	}
 }
 
@@ -751,7 +1152,28 @@ func (d *Document) DuplicateElementToParent(elm, parent *Element) *Element {
 	}
 	d.appendElement(cpy)
 	d.ChangeElementParentWithoutApply(cpy, parent)
-	d.stylizer.ApplyStyles(d.style, d)
+	d.ApplyStyles()
+	return cpy
+}
+
+// DuplicateElementToParentWithoutApplyStyles appends a template directly
+// under its destination. Cloning under a hidden template container first
+// would also deactivate its controls. Index only the new tree so creating
+// a panel of rows does not rebuild every document index for every row.
+func (d *Document) DuplicateElementToParentWithoutApplyStyles(elm, parent *Element) *Element {
+	cpy := elm.Clone(parent)
+	cpy.RemoveAttribute("id")
+	var add func(*Element)
+	add = func(e *Element) {
+		if e.UI != nil {
+			setupEvents(e, d.funcMap)
+			d.indexElement(e)
+		}
+		for _, child := range e.Children {
+			add(child)
+		}
+	}
+	add(cpy)
 	return cpy
 }
 
@@ -761,7 +1183,7 @@ func (d *Document) DuplicateElementToParent(elm, parent *Element) *Element {
 // end, after all copies are created.
 func (d *Document) DuplicateElementRepeat(elm *Element, count int) []*Element {
 	elms := d.DuplicateElementRepeatWithoutApplyStyles(elm, count)
-	d.stylizer.ApplyStyles(d.style, d)
+	d.ApplyStyles()
 	return elms
 }
 
@@ -769,28 +1191,48 @@ func (d *Document) DuplicateElementRepeatWithoutApplyStyles(elm *Element, count 
 	elms := make([]*Element, count)
 	for i := range count {
 		elms[i] = elm.Clone(elm.Parent.Value())
-		d.appendElement(elms[i])
+		if elm.Attribute("id") != "" {
+			elms[i].SetAttribute("id", "")
+		}
+		d.appendElementTree(elms[i])
 	}
-	d.stylizer.ApplyStyles(d.style, d)
+	if count > 0 {
+		d.reloadElementCaches()
+	}
 	return elms
 }
 
 func (d *Document) SetElementIdWithoutApplyStyles(elm *Element, id string) {
 	defer tracing.NewRegion("Document.SetElementIdWithoutApplyStyles").End()
-	currentId := elm.Attribute("id")
-	if currentId != "" {
-		delete(d.ids, currentId)
-	}
-	elm.SetAttribute("id", id)
-	if id != "" {
-		d.ids[id] = elm
+	if before, changed := d.updateElementId(elm, id); changed {
+		d.deferRestyle(d.style.IDChangeScope(before, id))
 	}
 }
 
+// SetElementId changes the id of elm and restyles the elements the change
+// can affect.
 func (d *Document) SetElementId(elm *Element, id string) {
 	defer tracing.NewRegion("Document.SetElementId").End()
-	d.SetElementIdWithoutApplyStyles(elm, id)
-	d.ApplyStyles()
+	scope := style.ScopeNone
+	if before, changed := d.updateElementId(elm, id); changed {
+		scope = d.style.IDChangeScope(before, id)
+	}
+	d.restyle(elm, scope)
+}
+
+// updateElementId gives elm the id and updates the id index. It returns the
+// id elm had and whether its id attribute changed.
+func (d *Document) updateElementId(elm *Element, id string) (before string, changed bool) {
+	before = elm.Attribute("id")
+	changed = !elm.HasAttribute("id") || before != id
+	if before != "" {
+		d.removeId(before)
+	}
+	elm.setAttribute("id", id)
+	if id != "" {
+		d.setId(id, elm)
+	}
+	return before, changed
 }
 
 func (d *Document) ChangeElementParent(child, parent *Element) {
@@ -820,19 +1262,58 @@ func (d *Document) ChangeElementParentWithoutApply(child, parent *Element) {
 	parent.Children = append(parent.Children, child)
 	child.Parent = weak.Make(parent)
 	parent.UIPanel.AddChild(child.UI)
+	invalidateFontMetrics()
+	d.stylesStale = true
 }
 
 func (d *Document) appendElement(elm *Element) {
+	d.appendElementTree(elm)
+	d.reloadElementCaches()
+}
+
+func (d *Document) appendElementTree(elm *Element) {
+	d.stylesStale = true
 	var addChildren func(target *Element)
 	addChildren = func(target *Element) {
-		d.Elements = append(d.Elements, target)
-		setupEvents(target, d.funcMap)
+		if target.UI != nil {
+			d.Elements = append(d.Elements, target)
+			setupEvents(target, d.funcMap)
+			if d.StandardsMode {
+				d.bindControl(target)
+			}
+		}
 		for i := range target.Children {
 			addChildren(target.Children[i])
 		}
 	}
 	addChildren(elm)
-	d.reloadElementCaches()
+}
+
+// SortChildrenWithoutApply keeps DOM order and layout order in sync, preserving
+// the slots occupied by native controls such as scrollbars. Apply styles once
+// after a batch so structural selectors see the final sibling order.
+func (d *Document) SortChildrenWithoutApply(parent *Element, compare func(a, b *Element) int) {
+	if slices.IsSortedFunc(parent.Children, compare) {
+		return
+	}
+	d.stylesStale = true
+	slices.SortStableFunc(parent.Children, compare)
+	ordered := make([]*engine.Entity, 0, len(parent.Children))
+	members := make(map[*engine.Entity]bool, len(parent.Children))
+	for _, child := range parent.Children {
+		if child.UI != nil && child.UI.Entity().Parent == parent.UI.Entity() {
+			entity := child.UI.Entity()
+			ordered = append(ordered, entity)
+			members[entity] = true
+		}
+	}
+	for i, entity := range parent.UI.Entity().Children {
+		if members[entity] {
+			parent.UI.Entity().Children[i] = ordered[0]
+			ordered = ordered[1:]
+		}
+	}
+	parent.UI.SetDirty(ui.DirtyTypeGenerated)
 }
 
 func (d *Document) isElementInDocument(elm *Element) bool {
@@ -902,10 +1383,75 @@ func (d *Document) insertElementAt(elm *Element, parent *Element, index int) {
 	if parent != nil {
 		parent.Children = slices.Insert(parent.Children, index, elm)
 		elm.Parent = weak.Make(parent)
-		parent.UI.ToPanel().AddChild(elm.UI)
+		parent.UI.ToPanel().InsertChild(elm.UI, index)
 	}
 	if !d.isElementInDocument(elm) {
 		d.appendElement(elm)
 	}
-	d.stylizer.ApplyStyles(d.style, d)
+	d.ApplyStyles()
+}
+
+func (d *Document) setId(id string, elm *Element) {
+	d.idsMutex.Lock()
+	d.ids[id] = elm
+	d.idsMutex.Unlock()
+}
+
+func (d *Document) readId(id string) (*Element, bool) {
+	d.idsMutex.RLock()
+	out, ok := d.ids[id]
+	d.idsMutex.RUnlock()
+	return out, ok
+}
+
+func (d *Document) removeId(id string) {
+	d.idsMutex.Lock()
+	delete(d.ids, id)
+	d.idsMutex.Unlock()
+}
+
+// AssetPath resolves a reference against its stylesheet or owning HTML asset,
+// with support for existing database-root keys in game and editor templates.
+func (e *Element) AssetPath(key string) string {
+	if d := e.doc.Value(); d != nil {
+		owner := e.Stylizer.activeStylesheet
+		if owner == "" {
+			owner = d.basePath
+		}
+		return d.assetPath(owner, key)
+	}
+	return key
+}
+func (d *Document) assetPath(owner, key string) string {
+	if key == "" || strings.HasPrefix(key, "data:") {
+		return key
+	}
+	resolved := resolveScriptSrc(owner, key)
+	if resolved == "" {
+		return key
+	}
+	if d.uiMan != nil && d.uiMan.Host != nil {
+		if db := d.uiMan.Host.AssetDatabase(); db != nil && !db.Exists(resolved) && db.Exists(key) {
+			return key
+		}
+	}
+	return resolved
+}
+
+func hasHTML5Doctype(source string) bool {
+	tokens := xhtml.NewTokenizer(strings.NewReader(strings.TrimPrefix(source, "\uFEFF")))
+	for {
+		switch tokens.Next() {
+		case xhtml.CommentToken:
+			continue
+		case xhtml.TextToken:
+			if strings.TrimSpace(string(tokens.Text())) != "" {
+				return false
+			}
+		case xhtml.DoctypeToken:
+			return strings.EqualFold(strings.TrimSpace(tokens.Token().Data), "html")
+		default:
+			return false
+		}
+	}
 }

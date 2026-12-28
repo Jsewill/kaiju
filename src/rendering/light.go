@@ -1,57 +1,28 @@
 /******************************************************************************/
 /* light.go                                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/engine/assets"
-	"kaijuengine.com/engine/cameras"
-	"kaijuengine.com/engine/collision"
-	"kaijuengine.com/matrix"
-	"kaijuengine.com/rendering/vulkan_const"
 	"log/slog"
 	"unsafe"
 	"weak"
+
+	"kaijuengine.com/engine/assets"
+	"kaijuengine.com/engine/cameras"
+	"kaijuengine.com/engine/geometry"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/rendering/vulkan_const"
 )
 
 const (
+	// MaxLocalLights is the capacity of the compatibility uniform block.
+	// Per-view local lighting uses variable length LocalLightGrid records.
 	MaxLocalLights           = 20
 	cubeMapSides             = 6
-	lightDepthMapWidth       = 4096
-	lightDepthMapHeight      = 4096
 	lightWidth               = 50
 	lightHeight              = 50
 	lightDirectionalScaleOut = 50.0
@@ -62,8 +33,10 @@ const (
 )
 
 var (
-	lightDepthMaterial     [MaxCascades]weak.Pointer[Material]
-	lightCubeDepthMaterial weak.Pointer[Material]
+	lightDepthMaterial        [MaxCascades]weak.Pointer[Material]
+	lightMaskedDepthMaterial  [MaxCascades]weak.Pointer[Material]
+	lightSkinnedDepthMaterial [MaxCascades]weak.Pointer[Material]
+	lightCubeDepthMaterial    weak.Pointer[Material]
 )
 
 type LightType int
@@ -83,21 +56,23 @@ type GPULight struct {
 }
 
 type GPULightInfo struct {
-	Position    matrix.Vec3
-	Intensity   float32
-	Direction   matrix.Vec3
-	Cutoff      float32
-	Ambient     matrix.Vec3
-	OuterCutoff float32
-	Diffuse     matrix.Vec3
-	Constant    float32
-	Specular    matrix.Vec3
-	Linear      float32
-	Quadratic   float32
-	NearPlane   float32
-	FarPlane    float32
-	Type        int32
-	_           float32
+	Position     matrix.Vec3
+	Intensity    float32
+	Direction    matrix.Vec3
+	Cutoff       float32
+	Ambient      matrix.Vec3
+	OuterCutoff  float32
+	Diffuse      matrix.Vec3
+	Constant     float32
+	Specular     matrix.Vec3
+	Linear       float32
+	Quadratic    float32
+	NearPlane    float32
+	FarPlane     float32
+	Type         int32
+	ShadowIndex  int32
+	ClusterRange float32
+	_            [2]int32
 }
 
 type LightsForRender struct {
@@ -106,10 +81,11 @@ type LightsForRender struct {
 }
 
 type Light struct {
+	stableID         uint64
+	rangeOverride    float32
+	shadowPriority   float32
 	device           *GPUDevice
-	texture          *Texture
 	camera           cameras.Camera
-	renderPass       *RenderPass
 	lightSpaceMatrix [cubeMapSides]matrix.Mat4
 	ambient          matrix.Vec3
 	diffuse          matrix.Vec3
@@ -121,6 +97,7 @@ type Light struct {
 	constant         float32
 	linear           float32
 	quadratic        float32
+	clusterRange     float32
 	cutoff           float32
 	outerCutoff      float32
 	lightType        LightType
@@ -132,13 +109,46 @@ type Light struct {
 type LightShadowShaderData struct {
 	ShaderDataBase
 	LightIndex int32
+	// CPU-only source after the GPU payload for transform-less drawings.
+	modelSource *matrix.Mat4
 }
 
 func (t LightShadowShaderData) Size() int {
-	return int(unsafe.Sizeof(LightShadowShaderData{}) - ShaderBaseDataStart)
+	return int(ShaderBaseDataSize +
+		unsafe.Sizeof(LightShadowShaderData{}.LightIndex))
+}
+
+type maskedShadowShaderData struct {
+	ShaderDataBase
+	LightIndex  int32
+	Opacity     float32
+	modelSource *matrix.Mat4
+	source      interface{ ShadowOpacity() float32 }
+}
+
+func (s *maskedShadowShaderData) Size() int {
+	return int(ShaderBaseDataSize + unsafe.Sizeof(s.LightIndex) + unsafe.Sizeof(s.Opacity))
+}
+
+func (s *maskedShadowShaderData) SelectLights(lights LightsForRender) {
+	s.LightIndex = lights.directionalShadowLightIndex()
+	if s.modelSource != nil {
+		s.model = *s.modelSource
+	}
+	if s.source != nil {
+		s.Opacity = s.source.ShadowOpacity()
+	}
 }
 
 func SetupLightMaterials(materialCache *MaterialCache) error {
+	return SetupShadowCapacity(materialCache, MaxCascades)
+}
+func SetupShadowCapacity(materialCache *MaterialCache, capacity int) error {
+	capacity = min(MaxCascades, max(0, capacity))
+	materialCache.device.shadowCapacity = capacity
+	clear(lightDepthMaterial[:])
+	clear(lightMaskedDepthMaterial[:])
+	clear(lightSkinnedDepthMaterial[:])
 	setupMat := func(matKey string, materialCache *MaterialCache) (*Material, error) {
 		mat, err := materialCache.Material(matKey)
 		if err != nil {
@@ -152,11 +162,40 @@ func SetupLightMaterials(materialCache *MaterialCache) error {
 		assets.MaterialDefinitionLightDepthCSM1,
 		assets.MaterialDefinitionLightDepthCSM2,
 	}
-	for i := range mats {
+	masked := [...]string{
+		assets.MaterialDefinitionMaskedDepth,
+		assets.MaterialDefinitionMaskedDepthCSM1,
+		assets.MaterialDefinitionMaskedDepthCSM2,
+	}
+	skinned := [...]string{
+		assets.MaterialDefinitionSkinnedDepth,
+		assets.MaterialDefinitionSkinnedDepthCSM1,
+		assets.MaterialDefinitionSkinnedDepthCSM2,
+	}
+	// Older asset packs may lack specialized depth variants.
+	hasMasked := materialCache.assetDatabase.Exists(masked[0])
+	hasSkinned := materialCache.assetDatabase.Exists(skinned[0])
+	// Local projections reuse the first depth pass even in a sunless scene.
+	for i := range max(capacity, 1) {
 		if mat, err := setupMat(mats[i], materialCache); err != nil {
 			return err
 		} else {
 			lightDepthMaterial[i] = weak.Make(mat)
+		}
+		lightMaskedDepthMaterial[i] = weak.Pointer[Material]{}
+		if hasMasked {
+			mat, err := setupMat(masked[i], materialCache)
+			if err != nil {
+				return err
+			}
+			lightMaskedDepthMaterial[i] = weak.Make(mat)
+		}
+		if hasSkinned {
+			mat, err := setupMat(skinned[i], materialCache)
+			if err != nil {
+				return err
+			}
+			lightSkinnedDepthMaterial[i] = weak.Make(mat)
 		}
 	}
 	//if lightCubeDepthMaterial, err = setupMat(assets.MaterialDefinitionLightCubeDepth, materialCache); err != nil {
@@ -165,7 +204,10 @@ func SetupLightMaterials(materialCache *MaterialCache) error {
 	return nil
 }
 
-func NewLight(device *GPUDevice, assetDb assets.Database, materialCache *MaterialCache, lightType LightType) Light {
+// NewLight only initializes CPU-side light state. Shadow render passes are
+// renderer-owned shared resources and must never be constructed while an
+// editor entity is being attached.
+func NewLight(device *GPUDevice, _ assets.Database, _ *MaterialCache, lightType LightType) Light {
 	light := Light{
 		ambient:     matrix.NewVec3(0.1, 0.1, 0.1),
 		diffuse:     matrix.Vec3One(),
@@ -176,8 +218,8 @@ func NewLight(device *GPUDevice, assetDb assets.Database, materialCache *Materia
 		quadratic:   0.000007,
 		direction:   matrix.Vec3Down(),
 		lightType:   lightType,
-		cutoff:      matrix.Cos(matrix.Deg2Rad(32.5)),
-		outerCutoff: matrix.Cos(matrix.Deg2Rad(50.5)),
+		cutoff:      float32(matrix.Cos(matrix.Deg2Rad(32.5))),
+		outerCutoff: float32(matrix.Cos(matrix.Deg2Rad(50.5))),
 		reset:       true,
 		device:      device,
 	}
@@ -185,7 +227,6 @@ func NewLight(device *GPUDevice, assetDb assets.Database, materialCache *Materia
 		light.lightSpaceMatrix[i].Reset()
 	}
 	v30 := matrix.Vec3Zero()
-	light.setupRenderPass(assetDb)
 	switch light.lightType {
 	case LightTypeDirectional:
 		fallthrough
@@ -206,54 +247,158 @@ func NewLight(device *GPUDevice, assetDb assets.Database, materialCache *Materia
 		light.camera.SetNearPlane(0.01)
 		light.camera.SetFarPlane(10.0)
 	}
+	light.SetRange(0)
 	return light
 }
 
-func (l *Light) FrameDirty() bool { return l.reset }
+func (l *Light) FrameDirty() bool { return l.frameDirty || l.reset }
 
 func (l *Light) Type() LightType { return l.lightType }
 func (l *Light) IsValid() bool   { return l.device != nil }
+func (l *Light) CastsShadows() bool {
+	return l.castsShadows
+}
 
-func lightTransformDrawingToDepth(drawing *Drawing, cascades uint8) Drawing {
+// directionalShadowLightIndex returns the GPU light index that owns the shared
+// cascaded shadow maps. The current renderer has one set of directional CSM
+// render passes, so exactly one directional light can cast shadows per frame.
+func (l LightsForRender) directionalShadowLightIndex() int32 {
+	for i := range min(len(l.Lights), MaxLocalLights) {
+		light := &l.Lights[i]
+		if light.IsValid() && light.Type() == LightTypeDirectional && light.CastsShadows() {
+			return int32(i)
+		}
+	}
+	return -1
+}
+
+func (t *LightShadowShaderData) SelectLights(lights LightsForRender) {
+	t.LightIndex = lights.directionalShadowLightIndex()
+	if t.modelSource != nil {
+		t.model = *t.modelSource
+	}
+}
+
+func lightTransformDrawingToDepth(drawing *Drawing, cascade uint8, shared DrawInstance) Drawing {
 	copy := *drawing
-	copy.Material = lightDepthMaterial[cascades].Value()
-	copy.Material.IsLit = false
-	copy.Material.ReceivesShadows = false
-	copy.Material.CastsShadows = false
-	sd := &LightShadowShaderData{ShaderDataBase: NewShaderDataBase()}
-	drawing.ShaderData.addShadow(sd)
-	copy.ShaderData = sd
+	if copy.Static != nil {
+		copy.Static = copy.Static.shadowSection(cascade)
+		copy.Mesh = copy.Static.mesh
+	}
+	// Compiled materials share the surface record, including skinning and
+	// displacement inputs. The shadow program recomputes the same coverage.
+	if variant := drawing.Material.SelectRoot().shadowVariants[cascade]; variant != nil {
+		copy.Material = drawing.Material.variantInstance(variant, drawing.Material.Textures)
+		copy.SkipShadows = true
+		return copy
+	}
+	copy.Material = lightDepthMaterial[cascade].Value()
+	skin := drawing.ShaderData.SkinningHeader()
+	skinned := lightSkinnedDepthMaterial[cascade].Value()
+	if skin != nil && skinned != nil {
+		copy.Material = skinned
+		if pose, ok := shared.(*skinnedPassInstance); ok && pose.skin == skin {
+			copy.ShaderData = pose
+			return copy
+		}
+		base := NewShaderDataBase()
+		copy.ShaderData = WithSkinning(&LightShadowShaderData{ShaderDataBase: base, LightIndex: -1}, skin)
+		drawing.ShaderData.addShadow(copy.ShaderData)
+		return copy
+	}
+	masked := lightMaskedDepthMaterial[cascade].Value()
+	cutout := masked != nil && drawing.Material.shaderInfo.Name == "pbr_masked" && len(drawing.Material.Textures) > 0
+	if cutout {
+		copy.Material = drawing.Material.variantInstance(masked, drawing.Material.Textures[:1])
+	}
+	// Older asset packs may have only some of the cutout passes. Never
+	// share a masked instance buffer layout with an opaque depth shader.
+	if _, isMasked := shared.(*maskedShadowShaderData); shared != nil && shared.SkinningHeader() == nil && isMasked == cutout {
+		copy.ShaderData = shared
+		return copy
+	}
+	base := NewShaderDataBase()
+	var modelSource *matrix.Mat4
+	if drawing.Transform == nil {
+		modelSource = drawing.ShaderData.Base().ModelPtr()
+		base.SetModel(*modelSource)
+	} else {
+		base.SetModel(drawing.ShaderData.Base().InitModel)
+	}
+	if cutout {
+		source, _ := drawing.ShaderData.(interface{ ShadowOpacity() float32 })
+		copy.ShaderData = &maskedShadowShaderData{ShaderDataBase: base, LightIndex: -1, Opacity: 1, modelSource: modelSource, source: source}
+	} else {
+		copy.ShaderData = &LightShadowShaderData{ShaderDataBase: base, LightIndex: -1, modelSource: modelSource}
+	}
+	drawing.ShaderData.addShadow(copy.ShaderData)
 	return copy
 }
 
 func (l *Light) recalculate(camera cameras.Camera) {
+	l.recalculateGrid(camera, nil)
+}
+
+func (l *Light) recalculateGrid(camera cameras.Camera, grid *shadowGrid) {
 	if !l.reset && !camera.IsDirty() {
 		return
 	}
 	if l.lightType == LightTypeDirectional {
-		l.position = l.direction.Scale(-camera.FarPlane() * 0.5)
+		l.position = l.direction.Scale(-matrix.Float(camera.FarPlane()) * 0.5)
 		l.position.AddAssign(l.lastFollowPos)
 	}
 	switch l.lightType {
 	case LightTypeDirectional:
-		lightView := matrix.Mat4Identity()
-		lightProjection := matrix.Mat4Identity()
-		camView := camera.View()
+		direction := l.direction
+		if direction.LengthSquared() == 0 {
+			direction = matrix.Vec3Down()
+		}
+		direction.Normalize()
+		up := matrix.Vec3Up()
+		if matrix.Abs(direction.Y()) > 0.999 {
+			up = matrix.Vec3Right()
+		}
+		rotation := matrix.Mat4LookAt(matrix.Vec3Zero(), direction, up)
+		cameraToLight := camera.View()
+		cameraToLight.Inverse()
+		cameraToLight = matrix.Mat4Multiply(cameraToLight, rotation)
+		splits := camera.CSMCascadeDistances()
 		csmProjections := camera.LightFrustumCSMProjections()
-		for i := range csmProjections {
-			// TODO:  This shouldn't happen all the time, when the view changes,
-			// might be best to store it along side the camera frustum?
-			corners := collision.FrustumExtractCorners(camView, csmProjections[i])
-			center := corners.Center()
-			lightView.Reset()
-			lightEye := center.Add(l.direction)
-			lightEye.AddAssign(matrix.NewVec3(0.00001, 0, 0.00001))
-			lightView.LookAt(lightEye, center, matrix.Vec3Up())
-			mm := l.minMaxFromCorners(lightView, corners)
-			lightProjection.Reset()
-			lightProjection.Orthographic(mm.Min.X(), mm.Max.X(),
-				mm.Min.Y(), mm.Max.Y(), mm.Max.Z(), mm.Min.Z())
-			l.lightSpaceMatrix[i] = matrix.Mat4Multiply(lightView, lightProjection)
+		for i := range min(len(csmProjections), MaxCascades) {
+			// Fit a rotation-invariant sphere around each camera slice. Computing
+			// its extent in view space avoids cancellation at large world offsets.
+			near := matrix.Float(receiverNear(splits, camera.NearPlane(), i))
+			far := matrix.Float(splits[i])
+			scale := far
+			if camera.IsOrthographic() {
+				scale = 1
+			}
+			proj := csmProjections[i]
+			extent := matrix.Vec3{scale / proj[0], scale / proj[5], (far - near) * 0.5}
+			center := matrix.Mat4MultiplyVec4(cameraToLight, matrix.Vec4{0, 0, -(near + far) * 0.5, 1})
+			if grid != nil {
+				// The distant map can cover a full turn. Keep its light-space
+				// lattice fixed while the near maps follow the view direction.
+				if c, ok := camera.(*shadowCamera); ok && c.anchored && i == c.count-1 {
+					center = matrix.Mat4MultiplyVec4(rotation, camera.Position().AsVec4WithW(1))
+					extent[2] = far
+				}
+				l.lightSpaceMatrix[i] = grid.cascade(i, rotation, center, extent.Length())
+				continue
+			}
+			// Leave a texel border for filtering and snap in the fixed light
+			// basis so sub-texel camera movement cannot slide the depth grid.
+			texel := 2 * extent.Length() / (lightDepthMapWidth - 4)
+			radius := texel * lightDepthMapWidth * 0.5
+			view := rotation
+			view.Translate(matrix.Vec3{-matrix.Round(center.X()/texel) * texel,
+				-matrix.Round(center.Y()/texel) * texel, -center.Z()})
+			var projection matrix.Mat4
+			// Off-camera casters between the sun and the slice can still
+			// shadow it. Vulkan depth increases along the light direction.
+			projection.Orthographic(-radius, radius, -radius, radius,
+				-radius-lightDirectionalScaleOut, radius)
+			l.lightSpaceMatrix[i] = matrix.Mat4Multiply(view, projection)
 		}
 	case LightTypePoint:
 	case LightTypeSpot:
@@ -261,7 +406,7 @@ func (l *Light) recalculate(camera cameras.Camera) {
 	l.reset = false
 }
 
-func (l *Light) minMaxFromCorners(view matrix.Mat4, corners collision.FrustumCorners) matrix.Vec3MinMax {
+func (l *Light) minMaxFromCorners(view matrix.Mat4, corners geometry.FrustumCorners) matrix.Vec3MinMax {
 	mm := matrix.NewVec3MinMax()
 	for i := range corners {
 		trf := matrix.Mat4MultiplyVec4(view, corners[i])
@@ -288,40 +433,22 @@ func (l *Light) transformToGPULight() GPULight {
 
 func (l *Light) transformToGPULightInfo() GPULightInfo {
 	return GPULightInfo{
-		Position:    l.position,
-		Intensity:   l.intensity,
-		Cutoff:      l.cutoff,
-		Direction:   l.direction,
-		OuterCutoff: l.outerCutoff,
-		Ambient:     l.ambient,
-		Constant:    l.constant,
-		Diffuse:     l.diffuse,
-		Linear:      l.linear,
-		Specular:    l.specular,
-		Quadratic:   l.quadratic,
-		NearPlane:   l.camera.NearPlane(),
-		FarPlane:    l.camera.FarPlane(),
-		Type:        int32(l.lightType),
-	}
-}
-
-func (l *Light) setupRenderPass(assets assets.Database) {
-	rp := RenderPassData{}
-	if err := unmarshallJsonFile(assets, "light_depth.renderpass", &rp); err != nil {
-		slog.Error("failed to load light_depth.renderpass")
-		return
-	}
-	lp := l.device.LogicalDevice
-	if pass, ok := lp.renderPassCache[rp.Name]; !ok {
-		rpc := rp.Compile(l.device)
-		if p, err := rpc.ConstructRenderPass(l.device); err == nil {
-			lp.renderPassCache[rp.Name] = p
-			l.renderPass = p
-		} else {
-			slog.Error("failed to load the render pass for the light", "renderPass", rp.Name)
-		}
-	} else {
-		l.renderPass = pass
+		Position:     l.position,
+		Intensity:    l.intensity,
+		Cutoff:       l.cutoff,
+		Direction:    l.direction,
+		OuterCutoff:  l.outerCutoff,
+		Ambient:      l.ambient,
+		Constant:     l.constant,
+		Diffuse:      l.diffuse,
+		Linear:       l.linear,
+		Specular:     l.specular,
+		Quadratic:    l.quadratic,
+		NearPlane:    float32(l.camera.NearPlane()),
+		FarPlane:     float32(l.camera.FarPlane()),
+		Type:         int32(l.lightType),
+		ShadowIndex:  -1,
+		ClusterRange: l.clusterRange,
 	}
 }
 
@@ -386,6 +513,61 @@ func (l *Light) SetQuadratic(quadratic float32) {
 	l.setDirty()
 }
 
+// StableID identifies a light across frame snapshots and view reordering.
+// Zero is reserved for unregistered lights.
+func (l *Light) StableID() uint64      { return l.stableID }
+func (l *Light) SetStableID(id uint64) { l.stableID = id }
+
+// Range is the authored override. Zero selects the type's automatic range.
+func (l *Light) Range() float32 { return l.rangeOverride }
+
+// EffectiveRange is the influence radius used for culling and shading.
+func (l *Light) EffectiveRange() float32 { return l.clusterRange }
+
+func (l *Light) SetRange(radius float32) {
+	if !(radius > 0) || matrix.IsInf(radius, 0) {
+		radius = 0
+	}
+	l.rangeOverride = radius
+	if radius == 0 {
+		switch l.lightType {
+		case LightTypePoint:
+			radius = 50
+		case LightTypeSpot:
+			radius = 10
+		}
+	}
+	l.setEffectiveRange(radius)
+}
+
+// ShadowPriority biases shadow refresh scheduling without changing intensity.
+func (l *Light) ShadowPriority() float32 { return l.shadowPriority }
+func (l *Light) SetShadowPriority(priority float32) {
+	if matrix.IsNaN(priority) || matrix.IsInf(priority, 0) {
+		priority = 0
+	}
+	if l.shadowPriority != priority {
+		l.shadowPriority = priority
+		l.setDirty()
+	}
+}
+
+// SetClusterRange sets the influence radius in world units for clustered
+// point and spot lights. Their last 10% fades to zero. A nonpositive range
+// makes the light unbounded. Use SetRange(0) to restore automatic reach.
+func (l *Light) SetClusterRange(radius float32) {
+	l.rangeOverride = max(0, radius)
+	l.setEffectiveRange(radius)
+}
+
+func (l *Light) setEffectiveRange(radius float32) {
+	if l.clusterRange == radius {
+		return
+	}
+	l.clusterRange = radius
+	l.setDirty()
+}
+
 func (l *Light) SetCutoff(cutoff float32) {
 	if matrix.Approx(l.cutoff, cutoff) {
 		return
@@ -431,13 +613,13 @@ func (l *Light) SetCastsShadows(castsShadows bool) {
 		return
 	}
 	l.castsShadows = castsShadows
-	// TODO:  Create or remove shadow texture
 	l.setDirty()
 }
 
 func (l *Light) ResetFrameDirty() bool {
-	wasReset := l.frameDirty
+	wasReset := l.frameDirty || l.reset
 	l.frameDirty = false
+	l.reset = false
 	return wasReset
 }
 

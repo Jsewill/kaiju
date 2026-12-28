@@ -1,0 +1,47 @@
+#canvasTools {
+    height: var(--bar); flex-shrink: 0; padding: 0 6px; gap: 3px;
+    background-color: var(--header); border-bottom: 1px solid var(--line);
+}
+#studio #canvasTools button {
+    margin: 0; padding: 0 6px; width: auto; height: 24px; font-size: 12px;
+}
+#studio #canvasTools #canvasZoom { width: 48px; padding: 0; }
+#canvasTools.compact { height: 56px; flex-wrap: wrap; }
+#canvasTools.compact .grow { flex: none; width: 100%; height: 1px; }
+#canvas.compact { height: calc(100% - 56px); }
+#canvas {
+    position: relative; width: 100%; height: calc(100% - var(--bar));
+    overflow: hidden; background-color: var(--base); color: var(--text);
+}
+#frame, .cvBox, .cvTick {
+    position: absolute; top: 0; left: 0; pointer-events: none;
+}
+.cvTick { color: var(--subtle); font-size: 10px; white-space: nowrap; }
+.topTick { width: 44px; height: 13px; padding-left: 4px; border-left: 1px solid var(--edge); }
+.sideTick { width: 29px; height: 18px; padding-top: 1px; border-top: 1px solid var(--edge); }
+.cvFocus { border: 1px solid var(--hot); }
+.cvExtra { border: 1px solid var(--red); }
+.cvHover { border: 1px solid var(--subtle); }
+.cvGuide { background-color: #70A8FF; }
+#sliceMatte { background-color: #0C0E12EB; }
+.cvHandle { background-color: var(--text); border: 1px solid var(--red); }
+.cvGrip { background-color: var(--subtle); border-radius: var(--radius); }
+#canvasReadout {
+    position: absolute; bottom: 5px; left: 10px; padding: 2px 8px;
+    height: 21px; background-color: var(--header); color: var(--text);
+    border-radius: var(--radius); font-size: 12px; white-space: nowrap; pointer-events: none;
+}
+#previewError {
+    position: absolute; z-index: 30; left: 4%; width: 92%; top: 24px;
+    background-color: var(--panel); border: 1px solid var(--red);
+    border-radius: var(--radius); padding: 8px 12px;
+}
+#previewErrorTitle { color: var(--text); font-weight: bold; }
+#previewErrorText {
+    width: 100%; max-height: 112px; overflow-y: auto; padding: 4px 0;
+    color: var(--text); user-select: text; overflow-wrap: anywhere;
+}
+@media (max-width: 1050px) {
+    #studio #canvasTools button { font-size: 11px; padding: 0 3px; }
+    #canvasTools { gap: 1px; }
+}

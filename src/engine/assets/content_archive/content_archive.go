@@ -1,50 +1,23 @@
 /******************************************************************************/
 /* content_archive.go                                                         */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package content_archive
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"kaijuengine.com/platform/filesystem"
+	"io"
+	"os"
+	"sync"
+
 	"kaijuengine.com/platform/profiler/tracing"
-	"unsafe"
 )
 
 // Asset holds metadata.
@@ -53,64 +26,100 @@ type Asset struct {
 	Offset uint64
 	Size   uint32
 	CRC    uint32 // CRC32 of original (deobf) data.
-	Data   []byte // Loaded/cached deobf data.
+	Data   []byte // Used only by the packer.
 }
 
-// Archive manages the packed assets.
+// Archive retains only the immutable index on desktop. ReaderAt lets
+// concurrent asset loads access disjoint payloads without a shared cursor.
 type Archive struct {
-	mmap   []byte
+	mu     sync.RWMutex
+	source io.ReaderAt
 	assets map[string]Asset
 	obfKey []byte
 }
 
 func OpenArchiveFile(path string, key []byte) (*Archive, error) {
 	defer tracing.NewRegion("content_archive.OpenArchiveFile").End()
-	data, err := filesystem.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return OpenArchiveFromBytes(data, key)
+	return openPlatformArchive(path, key)
 }
 
 func OpenArchiveFromBytes(data []byte, key []byte) (*Archive, error) {
 	defer tracing.NewRegion("content_archive.OpenArchiveFromBytes").End()
-	if len(data) < 18 || !bytes.Equal(data[:4], title()) {
+	return openArchive(bytes.NewReader(data), int64(len(data)), key)
+}
+
+func openArchive(source io.ReaderAt, size int64, key []byte) (*Archive, error) {
+	var header [18]byte
+	if _, err := source.ReadAt(header[:], 0); err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(header[:4], title()) || binary.LittleEndian.Uint16(header[4:]) != 1 {
 		return nil, errors.New("invalid content archive")
 	}
+	numFiles := binary.LittleEndian.Uint32(header[6:])
+	indexSize := binary.LittleEndian.Uint64(header[10:])
+	if size < int64(len(header)) || indexSize > uint64(size)-uint64(len(header)) || uint64(numFiles)*17 > indexSize {
+		return nil, errors.New("invalid content archive index size")
+	}
 	arc := &Archive{
-		mmap:   data,
+		source: source,
 		assets: make(map[string]Asset),
 		obfKey: key,
 	}
-	numFiles := binary.LittleEndian.Uint32(arc.mmap[6:10])
-	indexEnd := binary.LittleEndian.Uint64(arc.mmap[10:18])
-	readMapArea := arc.mmap[18:]
-	pos := uint64(0)
-	for i := uint32(0); i < numFiles; i++ {
-		nameEnd := bytes.IndexByte(readMapArea[pos:], 0)
-		if nameEnd == -1 {
-			return nil, fmt.Errorf("bad name at %d", pos)
+	index := bufio.NewReader(io.NewSectionReader(source, int64(len(header)), int64(indexSize)))
+	dataStart := uint64(len(header)) + indexSize
+	var entry [16]byte
+	for i := range numFiles {
+		name, err := index.ReadString(0)
+		if err != nil {
+			return nil, fmt.Errorf("bad name at file %d: %w", i, err)
 		}
-		a := Asset{}
-		a.Name = string(readMapArea[pos : pos+uint64(nameEnd)])
-		pos += uint64(nameEnd + 1)
-		a.Offset = binary.LittleEndian.Uint64(readMapArea[pos : pos+8])
-		pos += uint64(unsafe.Sizeof(a.Offset))
-		a.Size = binary.LittleEndian.Uint32(readMapArea[pos : pos+4])
-		pos += uint64(unsafe.Sizeof(a.Size))
-		a.CRC = binary.LittleEndian.Uint32(readMapArea[pos : pos+4])
-		pos += uint64(unsafe.Sizeof(a.CRC))
+		if _, err := io.ReadFull(index, entry[:]); err != nil {
+			return nil, fmt.Errorf("bad index at file %d: %w", i, err)
+		}
+		a := Asset{
+			Name:   name[:len(name)-1],
+			Offset: binary.LittleEndian.Uint64(entry[:]),
+			Size:   binary.LittleEndian.Uint32(entry[8:]),
+			CRC:    binary.LittleEndian.Uint32(entry[12:]),
+		}
+		if a.Offset < dataStart || a.Offset > uint64(size) || uint64(a.Size) > uint64(size)-a.Offset || int(a.Size) < 0 {
+			return nil, fmt.Errorf("invalid data range for asset %q", a.Name)
+		}
 		arc.assets[a.Name] = a
-		if pos > indexEnd {
-			return nil, fmt.Errorf("index overflow at file %d", i)
-		}
 	}
 	return arc, nil
+}
+
+// Close releases the file or in-memory source after in-flight reads finish.
+func (a *Archive) Close() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	source := a.source
+	a.source = nil
+	if file, ok := source.(io.Closer); ok {
+		return file.Close()
+	}
+	return nil
 }
 
 func (a *Archive) Exists(name string) bool {
 	_, ok := a.assets[name]
 	return ok
+}
+
+// AssetInfo returns a copy of the archive index entry without reading its
+// payload. Offset is relative to the start of the archive. Data is nil.
+func (a *Archive) AssetInfo(name string) (Asset, bool) {
+	entry, ok := a.assets[name]
+	return entry, ok
+}
+
+// AssetSize reads only the immutable index. A subsequent Read still
+// checks the payload and can fail, for example after Close.
+func (a *Archive) AssetSize(name string) (int, bool) {
+	entry, ok := a.assets[name]
+	return int(entry.Size), ok
 }
 
 func (a *Archive) Read(name string) ([]byte, error) {
@@ -119,14 +128,17 @@ func (a *Archive) Read(name string) ([]byte, error) {
 	if !ok {
 		return nil, fmt.Errorf("asset %q not found", name)
 	}
-	if asset.Data != nil {
-		return asset.Data, nil
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.source == nil {
+		return nil, os.ErrClosed
 	}
-	start := int(asset.Offset)
-	end := start + int(asset.Size)
-	obfData := a.mmap[start:end]
 	deobfData := make([]byte, asset.Size)
-	copy(deobfData, obfData)
+	if len(deobfData) != 0 {
+		if _, err := a.source.ReadAt(deobfData, int64(asset.Offset)); err != nil {
+			return nil, fmt.Errorf("reading asset %q: %w", name, err)
+		}
+	}
 	keyLen := len(a.obfKey)
 	if keyLen > 0 {
 		for i, b := range deobfData {
@@ -137,6 +149,5 @@ func (a *Archive) Read(name string) ([]byte, error) {
 	if computedCRC != asset.CRC {
 		return nil, fmt.Errorf("CRC mismatch for %s (expected %08x, got %08x)", name, asset.CRC, computedCRC)
 	}
-	asset.Data = deobfData
 	return deobfData, nil
 }

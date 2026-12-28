@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* color.go                                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package matrix
@@ -39,25 +9,26 @@ package matrix
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 )
 
-type Color Vec4
+type Color Vec4T[float32]
 type Color8 [4]uint8
 
-func (c Color) R() Float                           { return c[R] }
-func (c Color) G() Float                           { return c[G] }
-func (c Color) B() Float                           { return c[B] }
-func (c Color) A() Float                           { return c[A] }
-func (c *Color) PR() *Float                        { return &c[R] }
-func (c *Color) PG() *Float                        { return &c[G] }
-func (c *Color) PB() *Float                        { return &c[B] }
-func (c *Color) PA() *Float                        { return &c[A] }
-func (c Color) RGBA() (Float, Float, Float, Float) { return c[R], c[G], c[B], c[A] }
-func (c *Color) SetR(r Float)                      { c[R] = r }
-func (c *Color) SetG(g Float)                      { c[G] = g }
-func (c *Color) SetB(b Float)                      { c[B] = b }
-func (c *Color) SetA(a Float)                      { c[A] = a }
+func (c Color) R() float32                                 { return c[R] }
+func (c Color) G() float32                                 { return c[G] }
+func (c Color) B() float32                                 { return c[B] }
+func (c Color) A() float32                                 { return c[A] }
+func (c *Color) PR() *float32                              { return &c[R] }
+func (c *Color) PG() *float32                              { return &c[G] }
+func (c *Color) PB() *float32                              { return &c[B] }
+func (c *Color) PA() *float32                              { return &c[A] }
+func (c Color) RGBA() (float32, float32, float32, float32) { return c[R], c[G], c[B], c[A] }
+func (c *Color) SetR(r float32)                            { c[R] = r }
+func (c *Color) SetG(g float32)                            { c[G] = g }
+func (c *Color) SetB(b float32)                            { c[B] = b }
+func (c *Color) SetA(a float32)                            { c[A] = a }
 
 func (c Color8) R() uint8                           { return c[R] }
 func (c Color8) G() uint8                           { return c[G] }
@@ -73,7 +44,7 @@ func (c *Color8) SetG(g uint8)                      { c[G] = g }
 func (c *Color8) SetB(b uint8)                      { c[B] = b }
 func (c *Color8) SetA(a uint8)                      { c[A] = a }
 
-func NewColor(r, g, b, a Float) Color {
+func NewColor(r, g, b, a float32) Color {
 	return Color{r, g, b, a}
 }
 
@@ -81,12 +52,50 @@ func NewColor8(r, g, b, a uint8) Color8 {
 	return Color8{r, g, b, a}
 }
 
+// https://bottosson.github.io/posts/oklab/#the-oklab-color-space
+// h (hue) is in degrees
+func OklchToColor(l, c, h, alpha float32) Color {
+	a := c * Cos(h*((2*math.Pi)/360.0))
+	b := c * Sin(h*((2*math.Pi)/360.0))
+	return OklabToColor(l, a, b, alpha)
+}
+
+// https://bottosson.github.io/posts/oklab/#converting-from-linear-srgb-to-oklab
+func OklabToColor(l, a, b, alpha float32) Color {
+	l_ := l + 0.3963377774*a + 0.2158037573*b
+	m_ := l - 0.1055613458*a - 0.0638541728*b
+	s_ := l - 0.0894841775*a - 1.2914855480*b
+
+	l__ := l_ * l_ * l_
+	a__ := m_ * m_ * m_
+	b__ := s_ * s_ * s_
+
+	c := Color{
+		+4.0767416621*l__ - 3.3077115913*a__ + 0.2309699292*b__,
+		-1.2684380046*l__ + 2.6097574011*a__ - 0.3413193965*b__,
+		-0.0041960863*l__ - 0.7034186147*a__ + 1.7076147010*b__,
+		alpha,
+	}
+
+	// https://bottosson.github.io/posts/colorwrong/#what-can-we-do%3F
+	// Oklab uses linear sRGB, convert to display sRGB
+	for i := range c[:3] {
+		if c[i] >= 0.0031308 {
+			c[i] = (1.055)*Pow(c[i], (1.0/2.4)) - 0.055
+		} else {
+			c[i] = 12.92 * c[i]
+		}
+		c[i] = max(min(c[i], 1), 0) // Naive clamping, could instead reduce chroma until no overflow
+	}
+	return c
+}
+
 func ColorFromColor8(c Color8) Color {
 	return Color{
-		Float(c[R]) / 255.0,
-		Float(c[G]) / 255.0,
-		Float(c[B]) / 255.0,
-		Float(c[A]) / 255.0,
+		float32(c[R]) / 255.0,
+		float32(c[G]) / 255.0,
+		float32(c[B]) / 255.0,
+		float32(c[A]) / 255.0,
 	}
 }
 
@@ -104,19 +113,19 @@ func Color8FromBytes(bytes []byte) Color8 {
 }
 
 func ColorFromVec3(v Vec3) Color {
-	return Color{v.X(), v.Y(), v.Z(), 1}
+	return Color{float32(v.X()), float32(v.Y()), float32(v.Z()), 1}
 }
 
 func ColorFromVec4(v Vec4) Color {
-	return Color{v.X(), v.Y(), v.Z(), v.W()}
+	return Color{float32(v.X()), float32(v.Y()), float32(v.Z()), float32(v.W())}
 }
 
 func ColorRGBAInt(r, g, b, a int) Color {
-	return Color{Float(r) / 255.0, Float(g) / 255.0, Float(b) / 255.0, Float(a) / 255.0}
+	return Color{float32(r) / 255.0, float32(g) / 255.0, float32(b) / 255.0, float32(a) / 255.0}
 }
 
 func ColorRGBInt(r, g, b int) Color {
-	return Color{Float(r) / 255.0, Float(g) / 255.0, Float(b) / 255.0, 1.0}
+	return Color{float32(r) / 255.0, float32(g) / 255.0, float32(b) / 255.0, 1.0}
 }
 
 func (c Color) AsColor8() Color8 { return Color8FromColor(c) }
@@ -126,12 +135,38 @@ func (c Color8) Equal(rhs Color8) bool {
 	return c[R] == rhs[R] && c[G] == rhs[G] && c[B] == rhs[B] && c[A] == rhs[A]
 }
 
-func ColorMix(lhs, rhs Color, amount Float) Color {
+func ColorMix(lhs, rhs Color, amount float32) Color {
 	return Color{
 		lhs[R] + (rhs[R]-lhs[R])*amount,
 		lhs[G] + (rhs[G]-lhs[G])*amount,
 		lhs[B] + (rhs[B]-lhs[B])*amount,
 		lhs[A] + (rhs[A]-lhs[A])*amount,
+	}
+}
+
+// ColorOver alpha-composites src "over" dst using straight (non-premultiplied)
+// alpha and returns the result as a straight-alpha color. This is the standard
+// Porter-Duff "over" operator:
+//
+//	A_out   = src.A + dst.A*(1-src.A)
+//	RGB_out = (src.RGB*src.A + dst.RGB*dst.A*(1-src.A)) / A_out
+//
+// When dst is opaque (the common case for calculated/"used" UI colors) the
+// result is opaque and is exactly what src looks like painted on top of dst.
+// If both src and dst are effectively transparent the result is transparent
+// (RGB carried from src so a sensible hue remains for later compositing).
+func ColorOver(src, dst Color) Color {
+	sa := src[A]
+	outA := sa + dst[A]*(1-sa)
+	if outA <= 0.00001 {
+		return Color{src[R], src[G], src[B], 0}
+	}
+	dContrib := dst[A] * (1 - sa)
+	return Color{
+		(src[R]*sa + dst[R]*dContrib) / outA,
+		(src[G]*sa + dst[G]*dContrib) / outA,
+		(src[B]*sa + dst[B]*dContrib) / outA,
+		outA,
 	}
 }
 
@@ -324,10 +359,10 @@ func (lhs Color8) Similar(rhs Color8, tolerance uint8) bool {
 		uint8(AbsInt(int(lhs[A])-int(rhs[A]))) <= tolerance
 }
 
-func (lhs Color) Equals(rhs Color) bool { return Vec4(lhs).Equals(Vec4(rhs)) }
+func (lhs Color) Equals(rhs Color) bool { return Vec4T[float32](lhs).Equals(Vec4T[float32](rhs)) }
 func (c Color) IsZero() bool            { return c.Equals(ColorZero()) }
 
-func (c Color) ScaleWithoutAlpha(scale Float) Color {
+func (c Color) ScaleWithoutAlpha(scale float32) Color {
 	return Color{c[R] * scale, c[G] * scale, c[B] * scale, c[A]}
 }
 

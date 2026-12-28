@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* plugin_api_doc.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package plugins
@@ -42,13 +12,14 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"kaijuengine.com/platform/profiler/tracing"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
+
+	"kaijuengine.com/platform/profiler/tracing"
 )
 
 var pkgSources = map[string][]string{}
@@ -90,7 +61,7 @@ func reflectCommentDocCommonType(t reflect.Type) string {
 		//}
 		//return reflectCommentDocCommonType(t.Elem())
 	default:
-		return t.Name()
+		return reflectedTypeName(t)
 	}
 }
 
@@ -206,6 +177,7 @@ func readMethodDoc(methodName string, t reflect.Type, m reflect.Type, sources []
 
 func reflectStructAPI(t reflect.Type, apiOut io.StringWriter) {
 	defer tracing.NewRegion("plugins.reflectStructAPI").End()
+	typeName := reflectedTypeName(t)
 	pt := reflect.PointerTo(t)
 	sources, err := pullSourceForType(t)
 	if err != nil {
@@ -215,10 +187,10 @@ func reflectStructAPI(t reflect.Type, apiOut io.StringWriter) {
 	for i := range pt.NumMethod() {
 		methods = append(methods, pt.Method(i))
 	}
-	apiOut.WriteString(fmt.Sprintf("---@class %s\n", t.Name()))
-	apiOut.WriteString(fmt.Sprintf("%s = {}\n\n", t.Name()))
-	apiOut.WriteString(fmt.Sprintf("---@return %s\n", t.Name()))
-	apiOut.WriteString(fmt.Sprintf("function %s.New() return nil end\n", t.Name()))
+	apiOut.WriteString(fmt.Sprintf("---@class %s\n", typeName))
+	apiOut.WriteString(fmt.Sprintf("%s = {}\n\n", typeName))
+	apiOut.WriteString(fmt.Sprintf("---@return %s\n", typeName))
+	apiOut.WriteString(fmt.Sprintf("function %s.New() return nil end\n", typeName))
 	for _, m := range methods {
 		mt := m.Type
 		comment, args := readMethodDoc(m.Name, t, mt, sources)
@@ -245,7 +217,7 @@ func reflectStructAPI(t reflect.Type, apiOut io.StringWriter) {
 				outs[i] = "0"
 			case reflect.Array, reflect.Slice:
 				if o.Name() != "" {
-					outs[i] = o.Name() + ".New()"
+					outs[i] = reflectedTypeName(o) + ".New()"
 				} else {
 					outs[i] = "{}"
 				}
@@ -253,12 +225,12 @@ func reflectStructAPI(t reflect.Type, apiOut io.StringWriter) {
 				outs[i] = reflectCreateDefaultForTypeName(
 					reflectCommentDocCommonType(o))
 			default:
-				outs[i] = o.Name() + ".New();"
+				outs[i] = reflectedTypeName(o) + ".New();"
 			}
 		}
 		out := "return " + strings.Join(outs, ", ")
 		apiOut.WriteString(fmt.Sprintf("function %s:%s(%s) %s end\n",
-			t.Name(), m.Name, strings.Join(args, ", "), out))
+			typeName, m.Name, strings.Join(args, ", "), out))
 	}
 	apiOut.WriteString("\n")
 }

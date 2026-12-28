@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* gpu_logical_device.go                                                      */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -42,29 +12,40 @@ import (
 
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/gpu_types"
 )
 
 type GPULogicalDevice struct {
-	GPUHandle
-	graphicsQueue   unsafe.Pointer
-	computeQueue    unsafe.Pointer
-	presentQueue    unsafe.Pointer
-	SwapChain       GPUSwapChain
-	bufferTrash     bufferDestroyer
-	dbg             memoryDebugger
-	renderPassCache map[string]*RenderPass
+	gpu_types.GpuHandle
+	backend            frameBackend
+	pipelineStatistics bool
+	updateAfterBind    bool
+	rayNegotiation     rayNegotiation
+	rayLimits          *rayQueryLimits
+	rayPipelineLimits  *rayPipelineLimits
+	graphicsQueue      unsafe.Pointer
+	computeQueue       unsafe.Pointer
+	presentQueue       unsafe.Pointer
+	SwapChain          GPUSwapChain
+	bufferTrash        bufferDestroyer
+	vfxArena           vfxArena
+	instanceArena      staticArena
+	instanceArenaBytes int
+	dbg                memoryDebugger
+	renderPassCache    map[string]*RenderPass
+	profileSamplers    map[profileSamplerKey]gpu_types.Sampler
 }
 
 type GPUImageCreateRequest struct {
-	Flags       GPUImageCreateFlags
-	ImageType   GPUImageType
-	Format      GPUFormat
+	Flags       gpu_types.ImageCreateFlags
+	ImageType   gpu_types.ImageType
+	Format      gpu_types.Format
 	Extent      matrix.Vec3i
 	MipLevels   uint32
 	ArrayLayers uint32
-	Samples     GPUSampleCountFlags
-	Tiling      GPUImageTiling
-	Usage       GPUImageUsageFlags
+	Samples     gpu_types.SampleCountFlags
+	Tiling      gpu_types.ImageTiling
+	Usage       gpu_types.ImageUsageFlags
 }
 
 func (g *GPULogicalDevice) Setup(inst *GPUApplicationInstance, physicalDevice *GPUPhysicalDevice) error {
@@ -75,6 +56,12 @@ func (g *GPULogicalDevice) Setup(inst *GPUApplicationInstance, physicalDevice *G
 }
 
 func (g *GPULogicalDevice) WaitIdle() {
+	if g.backend != nil {
+		if err := g.backend.WaitIdle(); err != nil {
+			slog.Error("Failed to wait for GPU", "error", err)
+		}
+		return
+	}
 	defer tracing.NewRegion("GPULogicalDevice.WaitIdle").End()
 	g.waitIdleImpl()
 }
@@ -82,15 +69,9 @@ func (g *GPULogicalDevice) WaitIdle() {
 func (g *GPULogicalDevice) WaitForRender(device *GPUDevice) {
 	defer tracing.NewRegion("GPULogicalDevice.WaitForRender").End()
 	g.WaitIdle()
-	fenceCount := len(g.SwapChain.Images)
-	fences := make([]GPUFence, fenceCount)
-	for i := range fenceCount {
-		fences[i].handle = unsafe.Pointer(g.SwapChain.renderFences[i].handle)
-	}
-	g.WaitForFences(fences[:])
 }
 
-func (g *GPULogicalDevice) WaitForFences(fences []GPUFence) {
+func (g *GPULogicalDevice) WaitForFences(fences []gpu_types.Fence) {
 	defer tracing.NewRegion("GPULogicalDevice.WaitForFences").End()
 	g.waitForFencesImpl(fences)
 }
@@ -100,17 +81,24 @@ func (g *GPULogicalDevice) SetupBufferDestroyer(device *GPUDevice) {
 	g.bufferTrash = newBufferDestroyer(device, &g.dbg)
 }
 
-func (g *GPULogicalDevice) ImageMemoryRequirements(image GPUImage) GPUMemoryRequirements {
+func (g *GPULogicalDevice) ImageMemoryRequirements(image gpu_types.Image) gpu_types.MemoryRequirements {
 	defer tracing.NewRegion("GPULogicalDevice.ImageMemoryRequirements").End()
 	return g.imageMemoryRequirementsImpl(image)
 }
 
-func (g *GPULogicalDevice) CreateImageView(id *TextureId, aspectFlags GPUImageAspectFlags, viewType GPUImageViewType) error {
+func (g *GPULogicalDevice) CreateImageView(id *TextureId, aspectFlags gpu_types.ImageAspectFlags, viewType gpu_types.ImageViewType) error {
 	defer tracing.NewRegion("GPULogicalDevice.CreateImageView").End()
 	return g.createImageViewImpl(id, aspectFlags, viewType)
 }
 
 func (g *GPULogicalDevice) FreeTexture(texId *TextureId) {
+	if g.backend != nil {
+		if texId.native != nil {
+			texId.native.Close()
+		}
+		*texId = TextureId{}
+		return
+	}
 	defer tracing.NewRegion("GPULogicalDevice.FreeTexture").End()
 	g.WaitIdle()
 	g.freeTextureImpl(texId)
@@ -124,28 +112,109 @@ func (g *GPULogicalDevice) RemakeSwapChain(window RenderingContainer, inst *GPUA
 func (g *GPULogicalDevice) DestroyGroup(group *DrawInstanceGroup) {
 	defer tracing.NewRegion("Vulkan.DestroyGroup").End()
 	g.WaitIdle()
+	g.releaseGroup(group)
+}
+
+// releaseGroup releases a group's per-view streams after the device has drained.
+func (g *GPULogicalDevice) releaseGroup(group *DrawInstanceGroup) {
+	group.static = nil
+	for _, state := range group.viewStates {
+		g.destroyGroupViewState(state)
+	}
+	group.viewStates = make(map[*RenderView]*DrawInstanceViewState)
+	if !group.instanceBuffer.buffers[0].IsValid() && !group.descriptorSets[0].IsValid() {
+		return
+	}
+	g.destroyGroupViewState(&DrawInstanceViewState{
+		InstanceDriverData: group.InstanceDriverData,
+		rawData:            group.rawData,
+		boundInstanceData:  group.boundInstanceData,
+	})
+	group.InstanceDriverData = InstanceDriverData{}
+	group.rawData.byteMapping = [maxFramesInFlight]unsafe.Pointer{}
+	clear(group.boundInstanceData)
+}
+
+func (g *GPULogicalDevice) destroyGroupViewState(state *DrawInstanceViewState) {
+	if state == nil {
+		return
+	}
+	if state.localCaster != nil {
+		g.destroyGroupViewState(state.localCaster)
+		state.localCaster = nil
+	}
+	if state.vfx != nil {
+		state.vfx.destroy(g)
+		state.vfx = nil
+	}
+	if state.static != nil {
+		state.static.destroy(g)
+		state.static = nil
+	}
+	if !drawInstanceViewStateHasResources(state) {
+		return
+	}
 	pd := bufferTrash{delay: maxFramesInFlight}
-	pd.pool = group.descriptorPool
+	g.retireInstanceStream(state)
+	pd.pool = state.descriptorPool
 	for i := 0; i < maxFramesInFlight; i++ {
-		pd.buffers[i] = group.instanceBuffer.buffers[i]
-		pd.memories[i] = group.instanceBuffer.memories[i]
-		pd.sets[i] = group.descriptorSets[i]
-		for k := range group.boundBuffers {
-			pd.namedBuffers[i] = append(pd.namedBuffers[i], group.boundBuffers[k].buffers[i])
-			pd.namedMemories[i] = append(pd.namedMemories[i], group.boundBuffers[k].memories[i])
+		pd.buffers[i] = state.instanceBuffer.buffers[i]
+		pd.memories[i] = state.instanceBuffer.memories[i]
+		pd.sets[i] = state.descriptorSets[i]
+		for k := range state.boundBuffers {
+			pd.namedBuffers[i] = append(pd.namedBuffers[i], state.boundBuffers[k].buffers[i])
+			pd.namedMemories[i] = append(pd.namedMemories[i], state.boundBuffers[k].memories[i])
 		}
 	}
-	clear(group.boundBuffers)
+	clear(state.boundBuffers)
 	g.bufferTrash.Add(pd)
 }
 
-func (g *GPULogicalDevice) DestroySemaphore(semaphore *GPUSemaphore) {
+func (g *GPULogicalDevice) destroyGroupDescriptorSets(state *DrawInstanceViewState) {
+	if state == nil {
+		return
+	}
+	if state.descriptorPool.IsValid() || len(validDescriptorSets(state.descriptorSets)) > 0 {
+		g.bufferTrash.Add(bufferTrash{
+			delay: maxFramesInFlight,
+			pool:  state.descriptorPool,
+			sets:  state.descriptorSets,
+		})
+	}
+	state.descriptorPool = gpu_types.DescriptorPool{}
+	state.descriptorSets = [maxFramesInFlight]gpu_types.DescriptorSet{}
+	state.descriptorLayout = gpu_types.DescriptorSetLayout{}
+	state.generatedSets = false
+	state.descriptorCache.Invalidate()
+}
+
+func drawInstanceViewStateHasResources(state *DrawInstanceViewState) bool {
+	if state.descriptorPool.IsValid() {
+		return true
+	}
+	for i := range maxFramesInFlight {
+		if state.descriptorSets[i].IsValid() ||
+			state.instanceBuffer.buffers[i].IsValid() ||
+			state.instanceBuffer.memories[i].IsValid() {
+			return true
+		}
+		for j := range state.boundBuffers {
+			if state.boundBuffers[j].buffers[i].IsValid() ||
+				state.boundBuffers[j].memories[i].IsValid() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *GPULogicalDevice) DestroySemaphore(semaphore *gpu_types.Semaphore) {
 	defer tracing.NewRegion("GPULogicalDevice.DestroySemaphore").End()
 	g.destroySemaphoreImpl(semaphore)
 	semaphore.Reset()
 }
 
-func (g *GPULogicalDevice) DestroyFence(fence *GPUFence) {
+func (g *GPULogicalDevice) DestroyFence(fence *gpu_types.Fence) {
 	defer tracing.NewRegion("GPULogicalDevice.DestroyFence").End()
 	g.destroyFenceImpl(fence)
 	fence.Reset()

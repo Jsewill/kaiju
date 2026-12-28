@@ -1,109 +1,194 @@
 /******************************************************************************/
 /* menu_bar.go                                                                */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package menu_bar
 
 import (
+	"bytes"
 	"fmt"
+	"image"
+	"image/png"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"time"
+
+	"kaijuengine.com/automation/session"
+	"kaijuengine.com/editor/editor_action"
 	"kaijuengine.com/editor/editor_overlay/create_entity_data"
 	"kaijuengine.com/editor/editor_overlay/file_browser"
 	"kaijuengine.com/editor/editor_overlay/input_prompt"
-	"kaijuengine.com/editor/editor_overlay/sponsors"
-	"kaijuengine.com/editor/project"
+	"kaijuengine.com/editor/editor_plugin"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/systems/logging"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/klib"
+
 	"kaijuengine.com/platform/filesystem"
 	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
-	"os"
-	"path/filepath"
+	"kaijuengine.com/platform/windowing"
+	"kaijuengine.com/rendering"
 )
 
 type MenuBar struct {
+	host          *engine.Host
 	doc           *document.Document
 	uiMan         ui.Manager
 	selectedPopup *document.Element
 	handler       MenuBarHandler
+	tabs          []WorkspaceTab
+	activeTabID   string
+	runStageLabel string
+}
+
+type menuBarTemplateData struct {
+	ShowGrid      bool
+	WorkspaceTabs []WorkspaceTab
+	ActiveTabID   string
+	ToolGroups    map[string][]session.ToolInfo
+}
+
+type extensionHandler interface {
+	LuaExtensionTools() []session.ToolInfo
+	Actions() *editor_action.Service
+}
+
+func (b *MenuBar) toolGroups() map[string][]session.ToolInfo {
+	handler, ok := b.handler.(extensionHandler)
+	if !ok {
+		return nil
+	}
+	groups := make(map[string][]session.ToolInfo)
+	for _, info := range handler.LuaExtensionTools() {
+		if group := info.UI.Menu; group != "" {
+			groups[group] = append(groups[group], info)
+		}
+	}
+	return groups
+}
+
+func (b *MenuBar) openExtension(el *document.Element) {
+	b.hidePopups()
+	if handler, ok := b.handler.(extensionHandler); ok {
+		handler.Actions().OpenLuaExtension(el.Attribute("data-extension"))
+	}
 }
 
 func (b *MenuBar) Initialize(host *engine.Host, handler MenuBarHandler) error {
 	defer tracing.NewRegion("MenuBar.Initialize").End()
+	b.host = host
 	b.handler = handler
 	b.uiMan.Init(host)
-	var err error
-	b.doc, err = markup.DocumentFromHTMLAsset(&b.uiMan, "editor/ui/global/menu_bar.go.html",
-		nil, map[string]func(*document.Element){
-			"clickLogo":                b.openMenuTarget,
-			"clickFile":                b.openMenuTarget,
-			"clickEdit":                b.openMenuTarget,
-			"clickCreate":              b.openMenuTarget,
-			"clickHelp":                b.openMenuTarget,
-			"clickStage":               b.clickStage,
-			"clickContent":             b.clickContent,
-			"clickShading":             b.clickShading,
-			"clickVfx":                 b.clickVfx,
-			"clickAnimation":           b.clickAnimation,
-			"clickUI":                  b.clickUI,
-			"clickSettings":            b.clickSettings,
+	return b.renderDocument()
+}
+
+// RebuildWorkspaceTabs replaces the menu bar's workspace tab strip with the
+// given ordered list and marks activeID as selected. Called by the editor
+// after workspace registration / settings changes. Re-renders the document
+// (popup state is rebuilt; this is rare enough that the cost is acceptable).
+func (b *MenuBar) RebuildWorkspaceTabs(tabs []WorkspaceTab, activeID string) {
+	defer tracing.NewRegion("MenuBar.RebuildWorkspaceTabs").End()
+	b.tabs = make([]WorkspaceTab, len(tabs))
+	copy(b.tabs, tabs)
+	b.activeTabID = activeID
+	if err := b.renderDocument(); err != nil {
+		slog.Error("failed to rebuild menu bar tabs", "error", err)
+	}
+}
+
+// SetActiveTab updates the selected tab styling without rebuilding the
+// document. Used on every workspace switch.
+func (b *MenuBar) SetActiveTab(id string) {
+	defer tracing.NewRegion("MenuBar.SetActiveTab").End()
+	b.activeTabID = id
+	if b.doc == nil {
+		return
+	}
+	menu, _ := b.doc.GetElementById("menu")
+	if id == "stage" {
+		b.doc.SetElementClassesWithoutApply(menu, "stageMenu")
+	} else {
+		b.doc.SetElementClassesWithoutApply(menu)
+	}
+	tabs := b.doc.GetElementsByGroup("tabs")
+	for i := range tabs {
+		if tabs[i].Attribute("data-workspace-id") == id {
+			b.doc.SetElementClassesWithoutApply(tabs[i], "workspaceTab", "tabSelected")
+		} else {
+			b.doc.SetElementClassesWithoutApply(tabs[i], "workspaceTab")
+		}
+	}
+	b.doc.ApplyStyles()
+}
+
+func (b *MenuBar) renderDocument() error {
+	defer tracing.NewRegion("MenuBar.renderDocument").End()
+	if b.doc != nil {
+		b.hidePopups()
+		b.doc.Destroy()
+		b.doc = nil
+	}
+	tplData := menuBarTemplateData{
+		ShowGrid:      b.handler.Settings().ShowGrid,
+		WorkspaceTabs: b.tabs,
+		ActiveTabID:   b.activeTabID,
+		ToolGroups:    b.toolGroups(),
+	}
+	doc, err := markup.DocumentFromHTMLAsset(&b.uiMan, "editor/ui/global/menu_bar.go.html",
+		tplData, map[string]func(*document.Element){
+			"clickLogo":       b.openMenuTarget,
+			"clickFile":       b.openMenuTarget,
+			"clickEdit":       b.openMenuTarget,
+			"clickCreate":     b.openMenuTarget,
+			"clickView":       b.openMenuTarget,
+			"clickTools":      b.openMenuTarget,
+			"openExtension":   b.openExtension,
+			"clickHelp":       b.openMenuTarget,
+			"hoverMenuTarget": b.hoverMenuTarget,
+			"clickToggleGrid": b.clickToggleGrid,
+			"clickViewportDisplay": func(*document.Element) {
+				b.hidePopups()
+				if open := b.handler.StageView().OnOpenDisplay; open != nil {
+					open()
+				}
+			},
+			"clickScreenshot":          b.clickScreenshot,
+			"clickWorkspace":           b.clickWorkspace,
+			"hoverWorkspace":           b.hoverWorkspace,
 			"clickNewStage":            b.clickNewStage,
 			"clickOpenStage":           b.clickOpenStage,
 			"clickSaveStage":           b.clickSaveStage,
 			"clickOpenCodeEditor":      b.clickOpenCodeEditor,
-			"clickBuild":               b.clickBuild,
-			"clickBuildAndRun":         b.clickBuildAndRun,
-			"clickBuildRelease":        b.clickBuildRelease,
-			"clickBuildAndRunRelease":  b.clickBuildAndRunRelease,
+			"clickProjectEngine":       b.clickProjectEngine,
 			"clickRunCurrentStage":     b.clickRunCurrentStage,
-			"clickBuildAndroid":        b.clickBuildAndroid,
-			"clickBuildRunAndroid":     b.clickBuildRunAndroid,
+			"clickRunPlaytest":         func(*document.Element) { b.hidePopups(); b.handler.RunPlaytest() },
 			"clickExportProject":       b.clickExportProject,
-			"clickUndo":                b.clickUndo,
-			"clickRedo":                b.clickRedo,
 			"clickDuplicate":           b.clickDuplicate,
 			"clickCreateTemplate":      b.clickCreateTemplate,
 			"clickCreateEntityData":    b.clickCreateEntityData,
 			"clickCreateHtmlUi":        b.clickCreateHtmlUi,
+			"clickCreateCssStylesheet": b.clickCreateCssStylesheet,
+			"clickDistanceChain":       b.clickDistanceChain,
+			"clickRope":                b.clickRope,
+			"clickHingeChain":          b.clickHingeChain,
 			"clickNewCamera":           b.clickNewCamera,
 			"clickNewEntity":           b.clickNewEntity,
 			"clickNewLight":            b.clickNewLight,
+			"clickAction":              b.clickAction,
+			"clickCreateSphere":        b.clickCreateSphere,
+			"clickCreateCube":          b.clickCreateCube,
+			"clickCreateCapsule":       b.clickCreateCapsule,
+			"clickCreatePlane":         b.clickCreatePlane,
+			"clickCreateCylinder":      b.clickCreateCylinder,
+			"clickCreateCone":          b.clickCreateCone,
+			"clickCreateArrow":         b.clickCreateArrow,
 			"clickAbout":               b.clickAbout,
+			"clickUpdates":             func(*document.Element) { b.hidePopups(); b.handler.EditorUpdates() },
 			"clickLogs":                b.clickLogs,
 			"clickIssues":              b.clickIssues,
 			"clickRepository":          b.clickRepository,
@@ -111,11 +196,24 @@ func (b *MenuBar) Initialize(host *engine.Host, handler MenuBarHandler) error {
 			"clickMailArchives":        b.clickMailArchives,
 			"clickCreatePluginProject": b.clickCreatePluginProject,
 			"clickCloseEditor":         b.clickCloseEditor,
-			"clickSponsors":            b.clickSponsors,
 			"popupMiss":                b.popupMiss,
 		})
+	if err != nil {
+		return err
+	}
+	b.doc = doc
+	if b.runStageLabel != "" {
+		b.applyRunStageProgress()
+	}
 	b.doc.Clean()
-	return err
+	for _, m := range b.doc.GetElementsByClass("menuEntry") {
+		target := m.Attribute("data-target")
+		pop, _ := b.doc.GetElementById(target)
+		b.setPopupUiPos(m, pop)
+	}
+	b.doc.ApplyStyles()
+	b.hidePopups()
+	return nil
 }
 
 func (b *MenuBar) Focus() { b.uiMan.EnableUpdate() }
@@ -125,104 +223,110 @@ func (b *MenuBar) IsFocusedOnInput() bool {
 	return b.uiMan.Group.IsFocusedOnInput()
 }
 
-func (b *MenuBar) SetWorkspaceStage() {
-	t, _ := b.doc.GetElementById("tabStage")
-	b.selectTab(t)
-}
-
-func (b *MenuBar) SetWorkspaceContent() {
-	t, _ := b.doc.GetElementById("tabContent")
-	b.selectTab(t)
-}
-
-func (b *MenuBar) SetWorkspaceShading() {
-	t, _ := b.doc.GetElementById("tabShading")
-	b.selectTab(t)
-}
-
-func (b *MenuBar) SetWorkspaceVfx() {
-	t, _ := b.doc.GetElementById("tabVfx")
-	b.selectTab(t)
-}
-
-func (b *MenuBar) SetWorkspaceAnimation() {
-	t, _ := b.doc.GetElementById("tabAnimation")
-	b.selectTab(t)
-}
-
-func (b *MenuBar) SetWorkspaceUI() {
-	t, _ := b.doc.GetElementById("tabUI")
-	b.selectTab(t)
-}
-
-func (b *MenuBar) SetWorkspaceSettings() {
-	t, _ := b.doc.GetElementById("tabSettings")
-	b.selectTab(t)
+func (b *MenuBar) setPopupUiPos(e *document.Element, pop *document.Element) {
+	defer tracing.NewRegion("MenuBar.setPopupUiPos").End()
+	t := &e.UI.Entity().Transform
+	x := float32(t.WorldPosition().X()) + float32(b.uiMan.Host.Window.Width())*0.5 -
+		float32(e.UI.Layout().PixelSize().X())*0.5
+	b.doc.SetElementStylePropertyWithoutApply(pop, "left", fmt.Sprintf("%gpx", x/b.uiMan.Host.UIScale()))
 }
 
 func (b *MenuBar) openMenuTarget(e *document.Element) {
 	defer tracing.NewRegion("MenuBar.openMenuTarget").End()
-	target := e.Attribute("data-target")
-	pop, _ := b.doc.GetElementById(target)
-	b.selectedPopup = pop
+	pop := b.popupForMenuTarget(e)
+	if pop == nil {
+		return
+	}
 	if pop.UI.Entity().IsActive() {
 		b.hidePopups()
-	} else {
-		pops := b.doc.GetElementsByClass("popup")
-		for i := range pops {
-			if pop != pops[i] {
-				pops[i].UI.Hide()
-			}
-		}
-		pop.UI.Show()
-		t := &e.UI.Entity().Transform
-		x := t.WorldPosition().X() + float32(b.uiMan.Host.Window.Width())*0.5 -
-			e.UI.Layout().PixelSize().X()*0.5
-		pop.UI.Layout().SetInnerOffsetLeft(x)
+		return
+	}
+	b.showPopup(e, pop)
+}
+
+func (b *MenuBar) hoverMenuTarget(e *document.Element) {
+	defer tracing.NewRegion("MenuBar.hoverMenuTarget").End()
+	if b.selectedPopup == nil {
+		return
+	}
+	pop := b.popupForMenuTarget(e)
+	if pop == nil || pop == b.selectedPopup {
+		return
+	}
+	b.showPopup(e, pop)
+}
+
+func (b *MenuBar) popupForMenuTarget(e *document.Element) *document.Element {
+	target := e.Attribute("data-target")
+	pop, _ := b.doc.GetElementById(target)
+	return pop
+}
+
+func (b *MenuBar) showPopup(target, pop *document.Element) {
+	defer tracing.NewRegion("MenuBar.showPopup").End()
+	if b.selectedPopup == nil {
 		b.handler.BlurInterface()
 		b.uiMan.Host.RunOnMainThread(b.Focus)
 	}
+	b.setPopupUiPos(target, pop)
+	b.doc.ApplySubtreeStyles(pop)
+	b.updateShortcuts()
+	if pop.Attribute("id") == "filePopup" {
+		entry, _ := b.doc.GetElementById("projectEngine")
+		label := "Project engine..."
+		if cfg, err := b.handler.Project().EngineConfig(); err == nil {
+			label = "Project engine (" + cfg.Mode + ")..."
+		}
+		entry.InnerLabel().SetText(label)
+	}
+	if pop.Attribute("id") == "viewPopup" {
+		display, _ := b.doc.GetElementById("viewportDisplay")
+		display.UI.SetVisibility(b.handler.StageView().OnOpenDisplay != nil)
+		grid, _ := b.doc.GetElementById("toggleGrid")
+		label := "Show Grid"
+		if b.handler.StageView().IsGridVisible() {
+			label = "Hide Grid"
+		}
+		grid.InnerLabel().SetText(label)
+	}
+	b.selectedPopup = pop
+	pops := b.doc.GetElementsByClass("popup")
+	for i := range pops {
+		if pop == pops[i] {
+			continue
+		}
+		pops[i].UI.Hide()
+	}
+	pop.UI.Show()
 }
 
-func (b *MenuBar) clickStage(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickStage").End()
-	b.selectTab(e)
-	b.handler.StageWorkspaceSelected()
+// Let the drag source decide which workspaces can receive it. Wait until
+// both UI managers have processed the movement that crossed the drag threshold.
+func (b *MenuBar) hoverWorkspace(e *document.Element) {
+	win := b.host.Window
+	if !win.Cursor.Held() || win.Cursor.Cancelled() {
+		return
+	}
+	doc := b.doc
+	b.host.RunNextFrame(func() {
+		drag, ok := windowing.DragData().(interface{ DragEnterWorkspace(string) })
+		if ok && b.doc == doc && win.Cursor.Held() && !win.Cursor.Cancelled() && e.UI.PaintContainsPoint(win.NavigationCenteredPosition()) {
+			drag.DragEnterWorkspace(e.Attribute("data-workspace-id"))
+		}
+	})
 }
 
-func (b *MenuBar) clickContent(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickContent").End()
-	b.selectTab(e)
-	b.handler.ContentWorkspaceSelected()
-}
-
-func (b *MenuBar) clickShading(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickShading").End()
-	b.selectTab(e)
-	b.handler.ShadingWorkspaceSelected()
-}
-
-func (b *MenuBar) clickVfx(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickAnimation").End()
-	b.selectTab(e)
-	b.handler.VfxWorkspaceSelected()
-}
-
-func (b *MenuBar) clickAnimation(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickAnimation").End()
-	b.selectTab(e)
-}
-
-func (b *MenuBar) clickUI(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickUI").End()
-	b.selectTab(e)
-	b.handler.UIWorkspaceSelected()
-}
-
-func (b *MenuBar) clickSettings(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.clickSettings").End()
-	b.selectTab(e)
-	b.handler.SettingsWorkspaceSelected()
+// clickWorkspace is the single shared click handler for all workspace tabs.
+// It reads the workspace id from the data-workspace-id attribute and asks the
+// editor to switch. The editor's setWorkspaceState in turn calls SetActiveTab
+// to keep the visual state in sync.
+func (b *MenuBar) clickWorkspace(e *document.Element) {
+	defer tracing.NewRegion("MenuBar.clickWorkspace").End()
+	id := e.Attribute("data-workspace-id")
+	if id == "" {
+		return
+	}
+	b.handler.WorkspaceSelected(id)
 }
 
 func (b *MenuBar) clickNewStage(*document.Element) {
@@ -242,16 +346,6 @@ func (b *MenuBar) clickSaveStage(*document.Element) {
 	b.handler.SaveCurrentStage()
 }
 
-func (b *MenuBar) clickUndo(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickUndo").End()
-	b.handler.History().Undo()
-}
-
-func (b *MenuBar) clickRedo(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickRedo").End()
-	b.handler.History().Redo()
-}
-
 func (b *MenuBar) clickDuplicate(*document.Element) {
 	defer tracing.NewRegion("MenuBar.clickDuplicate").End()
 	b.hidePopups()
@@ -268,17 +362,18 @@ func (b *MenuBar) clickCreateEntityData(*document.Element) {
 	defer tracing.NewRegion("MenuBar.clickCreateEntityData").End()
 	b.hidePopups()
 	b.handler.BlurInterface()
-	create_entity_data.Show(b.uiMan.Host, b.handler.ProjectFileSystem(), create_entity_data.Config{
-		OnCreate: func() {
-			// TODO:  Rather than doing a broad ReadSourceCode, just do a
-			// targeted import of the specific file. Would need to return it
-			// in the callback.
-			// goroutine
+	_, err := create_entity_data.Show(b.uiMan.Host, b.handler.ProjectFileSystem(), create_entity_data.Config{
+		OnCreate: func(path string) {
 			go b.handler.Project().ReadSourceCode()
 			b.handler.FocusInterface()
+			b.handler.OpenCodeEditorAt(path)
 		},
 		OnCancel: b.handler.FocusInterface,
 	})
+	if err != nil {
+		b.handler.FocusInterface()
+		slog.Error("failed to open gameplay component dialog", "error", err)
+	}
 }
 
 func (b *MenuBar) clickCreateHtmlUi(*document.Element) {
@@ -298,6 +393,41 @@ func (b *MenuBar) clickCreateHtmlUi(*document.Element) {
 		},
 	})
 }
+func (b *MenuBar) clickCreateCssStylesheet(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateCssStylesheet").End()
+	b.hidePopups()
+	b.handler.BlurInterface()
+	input_prompt.Show(b.uiMan.Host, input_prompt.Config{
+		Title:       "Name your CSS file",
+		Description: "Give a friendly name to your css file",
+		Placeholder: "Name...",
+		ConfirmText: "Create",
+		CancelText:  "Cancel",
+		OnCancel:    b.handler.FocusInterface,
+		OnConfirm: func(name string) {
+			b.handler.FocusInterface()
+			b.handler.CreateCssStylesheetFile(name)
+		},
+	})
+}
+
+func (b *MenuBar) clickDistanceChain(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickDistanceChain").End()
+	b.hidePopups()
+	b.handler.ConnectSelectedAsDistanceChain()
+}
+
+func (b *MenuBar) clickRope(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickRope").End()
+	b.hidePopups()
+	b.handler.ConnectSelectedAsRope()
+}
+
+func (b *MenuBar) clickHingeChain(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickHingeChain").End()
+	b.hidePopups()
+	b.handler.ConnectSelectedAsHingeChain()
+}
 
 func (b *MenuBar) clickOpenCodeEditor(*document.Element) {
 	defer tracing.NewRegion("MenuBar.clickOpenCodeEditor").End()
@@ -305,52 +435,38 @@ func (b *MenuBar) clickOpenCodeEditor(*document.Element) {
 	b.handler.OpenCodeEditor()
 }
 
-func (b *MenuBar) clickBuild(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickBuild").End()
-	b.hidePopups()
-	b.handler.Build(project.GameBuildModeDebug)
+// SetRunStageProgress shows the current launch step. An empty label restores Play.
+func (b *MenuBar) SetRunStageProgress(label string) {
+	if b.runStageLabel == label {
+		return
+	}
+	b.runStageLabel = label
+	if b.doc != nil {
+		b.applyRunStageProgress()
+	}
 }
 
-func (b *MenuBar) clickBuildAndRun(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickBuildAndRun").End()
-	b.hidePopups()
-	b.handler.BuildAndRun(project.GameBuildModeDebug)
-}
-
-func (b *MenuBar) clickBuildRelease(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickBuildRelease").End()
-	b.hidePopups()
-	b.handler.Build(project.GameBuildModeRelease)
-}
-
-func (b *MenuBar) clickBuildAndRunRelease(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickBuildAndRunRelease").End()
-	b.hidePopups()
-	b.handler.BuildAndRun(project.GameBuildModeRelease)
+func (b *MenuBar) applyRunStageProgress() {
+	button, _ := b.doc.GetElementById("runStage")
+	icon, _ := b.doc.GetElementById("runStageIcon")
+	label, _ := b.doc.GetElementById("runStageLabel")
+	if b.runStageLabel == "" {
+		b.doc.SetElementClasses(button)
+		icon.InnerLabel().SetText("\ue037")
+		label.InnerLabel().SetText("Run stage")
+	} else {
+		b.doc.SetElementClasses(button, "busy")
+		icon.InnerLabel().SetText("\ue88b")
+		label.InnerLabel().SetText(b.runStageLabel)
+	}
 }
 
 func (b *MenuBar) clickRunCurrentStage(*document.Element) {
 	defer tracing.NewRegion("MenuBar.clickRunCurrentStage").End()
 	b.hidePopups()
-	b.handler.BuildAndRunCurrentStage()
-}
-
-func (b *MenuBar) clickBuildAndroid(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickBuildAndroid").End()
-	b.hidePopups()
-	bts := b.handler.Settings().BuildTools
-	// goroutine
-	go b.handler.Project().BuildAndroid(b.uiMan.Host.AssetDatabase(),
-		bts.AndroidNDK, bts.JavaHome, []string{"debug"})
-}
-
-func (b *MenuBar) clickBuildRunAndroid(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickBuildRunAndroid").End()
-	b.hidePopups()
-	bts := b.handler.Settings().BuildTools
-	// goroutine
-	go b.handler.Project().BuildRunAndroid(b.uiMan.Host.AssetDatabase(),
-		bts.AndroidNDK, bts.JavaHome, []string{"debug"})
+	if b.runStageLabel == "" {
+		b.handler.BuildAndRunCurrentStage()
+	}
 }
 
 func (b *MenuBar) clickExportProject(*document.Element) {
@@ -394,10 +510,58 @@ func (b *MenuBar) clickNewEntity(*document.Element) {
 	b.handler.CreateNewEntity()
 }
 
+func (b *MenuBar) clickAction(el *document.Element) {
+	b.hidePopups()
+	result := b.handler.Actions().Run(editor_action.Request{ID: editor_action.ActionID(el.Attribute("data-action")), Source: editor_action.SourceMenu})
+	if !result.OK {
+		slog.Warn(result.Message)
+	}
+}
+
 func (b *MenuBar) clickNewLight(*document.Element) {
 	defer tracing.NewRegion("MenuBar.clickNewLight").End()
 	b.hidePopups()
 	b.handler.CreateNewLight()
+}
+
+func (b *MenuBar) clickCreateSphere(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateSphere").End()
+	b.createPrimitive(rendering.PrimitiveMeshSphere)
+}
+
+func (b *MenuBar) clickCreateCube(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateCube").End()
+	b.createPrimitive(rendering.PrimitiveMeshTexturableCube)
+}
+
+func (b *MenuBar) clickCreateCapsule(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateCapsule").End()
+	b.createPrimitive(rendering.PrimitiveMeshCapsule)
+}
+
+func (b *MenuBar) clickCreatePlane(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreatePlane").End()
+	b.createPrimitive(rendering.PrimitiveMeshPlane)
+}
+
+func (b *MenuBar) clickCreateCylinder(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateCylinder").End()
+	b.createPrimitive(rendering.PrimitiveMeshCylinder)
+}
+
+func (b *MenuBar) clickCreateCone(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateCone").End()
+	b.createPrimitive(rendering.PrimitiveMeshCone)
+}
+
+func (b *MenuBar) clickCreateArrow(*document.Element) {
+	defer tracing.NewRegion("MenuBar.clickCreateArrow").End()
+	b.createPrimitive(rendering.PrimitiveMeshArrow)
+}
+
+func (b *MenuBar) createPrimitive(primitive rendering.PrimitiveMesh) {
+	b.hidePopups()
+	b.handler.CreatePrimitive(primitive)
 }
 
 func (b *MenuBar) clickAbout(*document.Element) {
@@ -443,45 +607,93 @@ func (b *MenuBar) clickMailArchives(*document.Element) {
 }
 
 func (b *MenuBar) clickCreatePluginProject(*document.Element) {
-	const pathA = "editor/editor_plugin/developer_plugins"
-	const pathB = "src/" + pathA
 	defer tracing.NewRegion("MenuBar.clickCreatePluginProject").End()
 	b.hidePopups()
+	folder, err := editor_plugin.PluginsFolder()
+	if err != nil {
+		slog.Error("failed to open plugins folder", "error", err)
+		return
+	}
 	b.handler.BlurInterface()
-	exePath, _ := os.Executable()
-	startPaths := [...]string{
-		filepath.Join(filepath.Dir(exePath), pathB),
-		filepath.Join(filepath.Dir(exePath), pathA),
-	}
-	for i := range startPaths {
-		if s, err := os.Stat(startPaths[i]); err == nil && s.IsDir() {
-			exePath = startPaths[i]
-			break
-		}
-	}
-	file_browser.Show(b.uiMan.Host, file_browser.Config{
-		Title:        "Select plugin project path",
-		StartingPath: exePath,
+	_, err = file_browser.Show(b.uiMan.Host, file_browser.Config{
+		Title:        "Choose an empty folder inside the plugins folder",
+		StartingPath: folder,
 		OnlyFolders:  true,
 		OnConfirm: func(paths []string) {
 			b.handler.FocusInterface()
+			if len(paths) == 0 || filepath.Clean(paths[0]) == filepath.Clean(folder) {
+				slog.Error("select a new subfolder for the plugin")
+				return
+			}
 			b.handler.CreatePluginProject(paths[0])
 		},
 		OnCancel: b.handler.FocusInterface,
 	})
+	if err != nil {
+		b.handler.FocusInterface()
+		slog.Error("failed to show plugin folder picker", "error", err)
+	}
 }
 
 func (b *MenuBar) clickCloseEditor(*document.Element) {
 	defer tracing.NewRegion("MenuBar.clickCloseEditor").End()
 	b.hidePopups()
-	b.uiMan.Host.Close()
+	b.uiMan.Host.Window.RequestClose()
 }
 
-func (b *MenuBar) clickSponsors(*document.Element) {
-	defer tracing.NewRegion("MenuBar.clickSupporters").End()
+func (b *MenuBar) clickToggleGrid(e *document.Element) {
+	defer tracing.NewRegion("MenuBar.clickToggleGrid").End()
+	visible := !b.handler.StageView().IsGridVisible()
+	b.handler.SetGridVisible(visible)
+	if lbl := e.InnerLabel(); lbl != nil {
+		if visible {
+			lbl.SetText("Hide Grid")
+		} else {
+			lbl.SetText("Show Grid")
+		}
+	}
 	b.hidePopups()
-	b.handler.BlurInterface()
-	sponsors.Show(b.uiMan.Host, b.handler.FocusInterface)
+}
+
+func (b *MenuBar) clickScreenshot(e *document.Element) {
+	defer tracing.NewRegion("MenuBar.clickScreenshot").End()
+	b.hidePopups()
+	host := e.UI.Host()
+	host.RunNextFrame(func() {
+		var pixels []byte
+		var width, height int
+		var err error
+		host.RunOnRenderThread(func(device *rendering.GPUDevice) {
+			pixels, err = device.Screenshot()
+			if err == nil {
+				size := device.LogicalDevice.SwapChain.Extent
+				width, height = int(size.X()), int(size.Y())
+			}
+		})
+		if err != nil {
+			slog.Error("Failed to capture the screenshot", "error", err)
+			return
+		}
+		if len(pixels) == 0 {
+			slog.Error("No pixels were returned for the frame")
+			return
+		}
+		img := image.NewRGBA(image.Rect(0, 0, width, height))
+		copy(img.Pix, pixels)
+		var buf bytes.Buffer
+		if err = png.Encode(&buf, img); err != nil {
+			slog.Error("Failed to encode the png file", "error", err)
+			return
+		}
+		fs := b.handler.Project().FileSystem()
+		fs.Mkdir("screenshots", os.ModePerm)
+		path := fmt.Sprintf("screenshots/%s.png", time.Now().Format("2006-01-02-03-04-05"))
+		if err := fs.WriteFile(path, buf.Bytes(), os.ModePerm); err != nil {
+			slog.Error("Failed to write the screenshot file", "error", err)
+			return
+		}
+		slog.Info("Screenshot captured", "path", path)
+	})
 }
 
 func (b *MenuBar) popupMiss(e *document.Element) {
@@ -491,24 +703,49 @@ func (b *MenuBar) popupMiss(e *document.Element) {
 	}
 }
 
-func (b *MenuBar) selectTab(e *document.Element) {
-	defer tracing.NewRegion("MenuBar.selectTab").End()
-	tabs := b.doc.GetElementsByGroup("tabs")
-	for i := range tabs {
-		b.doc.SetElementClassesWithoutApply(tabs[i], "workspaceTab", "edPanelBgHoverable")
-	}
-	b.doc.SetElementClassesWithoutApply(e, "workspaceTab", "edPanelBgHoverable", "tabSelected")
-	b.doc.ApplyStyles()
-	b.hidePopups()
-}
-
 func (b *MenuBar) hidePopups() {
 	defer tracing.NewRegion("MenuBar.hidePopups").End()
 	pops := b.doc.GetElementsByClass("popup")
 	for i := range pops {
 		pops[i].UI.Hide()
 	}
-	b.selectedPopup = nil
-	b.handler.FocusInterface()
-	b.uiMan.Host.RunOnMainThread(b.handler.FocusInterface)
+	if b.selectedPopup != nil {
+		b.selectedPopup = nil
+		b.handler.FocusInterface()
+	}
+}
+
+func (b *MenuBar) updateShortcuts() {
+	actions := b.handler.Actions()
+	if actions == nil {
+		return
+	}
+	bindings := actions.ActiveBindings(b.handler.Settings().ActionBindings)
+	for _, label := range b.doc.GetElementsByGroup("menuShortcuts") {
+		id := editor_action.ActionID(label.Attribute("data-binding"))
+		label.InnerLabel().SetText(editor_action.ShortcutLabel(bindings, id, b.activeTabID))
+	}
+}
+
+func (b *MenuBar) SetTabUnsaved(id string, dirty bool) {
+	if b.doc == nil {
+		return
+	}
+	for _, tab := range b.tabs {
+		if tab.ID != id {
+			continue
+		}
+		elm, ok := b.doc.GetElementById("tab_" + id)
+		if !ok {
+			return
+		}
+		name := tab.DisplayName
+		if dirty {
+			name += " •"
+		}
+		if label := elm.InnerLabel(); label != nil && label.Text() != name {
+			label.SetText(name)
+		}
+		return
+	}
 }

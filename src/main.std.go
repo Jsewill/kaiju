@@ -1,60 +1,80 @@
+//go:build !js
+
 /******************************************************************************/
 /* main.std.go                                                                */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+
 	"kaijuengine.com/bootstrap"
+	"kaijuengine.com/build"
 	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/component_schema/go_binding"
 	_ "kaijuengine.com/engine/ui/markup/css/properties" // Run init functions
 	_ "kaijuengine.com/engine_entity_data/content_id"   // Run the content id init
+	"kaijuengine.com/integration_testing"
 	"kaijuengine.com/platform/profiler"
 	"kaijuengine.com/plugins"
 )
 
-func _main(platformState any) {
+// Run before any platform event loop or game setup. A separate output file
+// keeps package initialization logs out of the editor's JSON response.
+func prepareLaunch() bool {
 	engine.LoadLaunchParams()
-	game := getGame()
+	if engine.LaunchParams.Generate != "schema" {
+		return true
+	}
+	if err := generateSchema(engine.LaunchParams.SchemaOutput); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	return false
+}
+
+func generateSchema(path string) error {
+	components, err := go_binding.CompiledSchemas()
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		return json.NewEncoder(os.Stdout).Encode(components)
+	}
+	data, err := json.Marshal(components)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
+}
+
+func _main(platformState any) error {
+	if engine.LaunchParams.Win32Test {
+		integration_testing.RunWindowOnlyTest()
+		return nil
+	}
+	var game bootstrap.GameInterface
+	if (build.Debug || build.RendererBenchmark) && engine.LaunchParams.IntegrationTest != "" {
+		var err error
+		game, err = integration_testing.IntegrationTestGame(engine.LaunchParams.IntegrationTest)
+		if err != nil {
+			panic(err)
+		}
+	} else {
+		game = getGame()
+	}
 	if engine.LaunchParams.Generate != "" {
 		switch engine.LaunchParams.Generate {
 		case "pluginapi":
 			plugins.GamePluginRegistry = append(plugins.GamePluginRegistry, game.PluginRegistry()...)
 			plugins.RegenerateAPI()
 		}
-		return
+		return nil
 	}
 	if engine.LaunchParams.Trace {
 		profiler.StartTrace()
@@ -63,9 +83,10 @@ func _main(platformState any) {
 	if engine.LaunchParams.RecordPGO {
 		profiler.StartPGOProfiler()
 	}
-	bootstrap.Main(game, platformState)
+	err := bootstrap.Main(game, platformState)
 	if engine.LaunchParams.RecordPGO {
 		profiler.StopPGOProfiler()
 	}
 	profiler.CleanupProfiler()
+	return err
 }

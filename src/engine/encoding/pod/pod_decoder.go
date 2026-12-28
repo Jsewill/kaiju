@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* pod_decoder.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package pod
@@ -40,8 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"kaijuengine.com/klib"
 	"reflect"
+
+	"kaijuengine.com/klib"
 )
 
 type Decoder struct {
@@ -86,11 +57,17 @@ func (d Decoder) decodeValue(val reflect.Value, typeLookup, fieldLookup []string
 	}
 	// Decode based on the type id
 	if val.Kind() == reflect.Interface {
+		if int(typeId) >= len(typeLookup) {
+			return fmt.Errorf("invalid POD type id %d", typeId)
+		}
 		key := typeLookup[typeId]
 		if r, ok := registry.Load(key); !ok {
 			return fmt.Errorf("missing registration in POD for '%s'", key)
 		} else {
 			ival := reflect.New(r.(reflect.Type)).Elem()
+			if !ival.Type().AssignableTo(val.Type()) {
+				return fmt.Errorf("cannot assign %s to %s", ival.Type(), val.Type())
+			}
 			err := d.decodeFieldsForType(ival, typeLookup, fieldLookup)
 			if err != nil {
 				return err
@@ -142,6 +119,8 @@ func (d Decoder) decodeSliceOrArray(val reflect.Value, typeLookup, fieldLookup [
 		val.Set(reflect.MakeSlice(val.Type(), int(count), int(count)))
 	} else if val.Kind() != reflect.Array {
 		return fmt.Errorf("expected slice or array, got %v", val.Kind())
+	} else if int(count) != val.Len() {
+		return fmt.Errorf("invalid array length %d for %s", count, val.Type())
 	}
 	// Decode each element
 	for i := 0; i < int(count); i++ {
@@ -155,6 +134,8 @@ func (d Decoder) decodeSliceOrArray(val reflect.Value, typeLookup, fieldLookup [
 
 func (d Decoder) decodeFieldsForType(val reflect.Value, typeLookup, fieldLookup []string) error {
 	switch val.Kind() {
+	case reflect.Array:
+		return d.decodeSliceOrArray(val, typeLookup, fieldLookup)
 	case reflect.Struct:
 		return d.decodeStruct(val, typeLookup, fieldLookup)
 	case reflect.Bool, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -163,6 +144,22 @@ func (d Decoder) decodeFieldsForType(val reflect.Value, typeLookup, fieldLookup 
 		reflect.Complex64, reflect.Complex128,
 		reflect.String:
 		return d.decodePrimitive(val)
+	case reflect.Int:
+		// Encoded as int32 by the encoder
+		var v int32
+		if err := klib.BinaryRead(d.r, &v); err != nil {
+			return fmt.Errorf("failed to read int value: %w", err)
+		}
+		val.SetInt(int64(v))
+		return nil
+	case reflect.Uint:
+		// Encoded as uint32 by the encoder
+		var v uint32
+		if err := klib.BinaryRead(d.r, &v); err != nil {
+			return fmt.Errorf("failed to read uint value: %w", err)
+		}
+		val.SetUint(uint64(v))
+		return nil
 	default:
 		return fmt.Errorf("unsupported kind for decoding: %v", val.Kind())
 	}

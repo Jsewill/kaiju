@@ -1,72 +1,53 @@
 /******************************************************************************/
 /* css_font_size.go                                                           */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
 	"errors"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/helpers"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
 )
 
-func setChildrenFontSize(elm *document.Element, size string, host *engine.Host) {
-	if elm.Stylizer.HasRule("font-size") {
-		return
-	}
-	if elm.IsText() {
-		lbl := elm.UI.ToLabel()
-		size := helpers.NumFromLengthWithFont(size, host.Window,
-			host.FontCache().EMSize(lbl.FontFace()))
-		lbl.SetFontSize(size)
-	} else {
-		for _, child := range elm.Children {
-			setChildrenFontSize(child, size, host)
-		}
-	}
-}
-
-func (p FontSize) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
+func (p FontSize) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
 	if len(values) != 1 {
 		return errors.New("FontSize requires exactly 1 value")
 	}
-	for _, child := range elm.Children {
-		setChildrenFontSize(child, values[0].Str, host)
-	}
+	size := elm.ResolveFontSize(values[0])
+	applyComputedFontSize(elm, size, elm.CSSRootFontSize())
 	return nil
+}
+
+func applyComputedFontSize(elm *document.Element, size, root float32) {
+	if elm == nil {
+		return
+	}
+	if elm.UI != nil {
+		switch elm.UI.Type() {
+		case ui.ElementTypeLabel:
+			elm.UI.ToLabel().SetFontSize(size)
+		case ui.ElementTypeInput:
+			elm.UI.ToInput().SetFontSize(size)
+		case ui.ElementTypeTextArea:
+			elm.UI.ToTextArea().SetFontSize(size)
+		case ui.ElementTypeSelect:
+			elm.UI.ToSelect().Caption().SetFontSize(size)
+		}
+	}
+	for _, child := range elm.Children {
+		if child != nil {
+			applyComputedFontSize(child, child.InheritedFontSize(size, root), root)
+		}
+	}
+	for _, child := range elm.Generated {
+		if child != nil {
+			applyComputedFontSize(child, child.InheritedFontSize(size, root), root)
+		}
+	}
 }

@@ -1,47 +1,25 @@
 /******************************************************************************/
 /* common_workspace.go                                                        */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package common_workspace
 
 import (
+	"kaijuengine.com/editor/editor_theme"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
+	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
+)
+
+// Match the shell dimensions in editor/ui/base.css for native layouts.
+const (
+	MenuBarHeight   = 32
+	StatusBarHeight = 20
 )
 
 type CommonWorkspace struct {
@@ -66,6 +44,10 @@ func (w *CommonWorkspace) ReloadUI(htmlPath string, withData any, funcMap map[st
 	var err error
 	w.Doc, err = markup.DocumentFromHTMLAsset(&w.UiMan, htmlPath, withData, funcMap)
 	if err == nil {
+		editor_theme.StyleNativeControls(w.Doc)
+		// Global menus and their popups live in separate documents. Order
+		// the workspace below them regardless of when its manager was created.
+		w.Doc.GetElementsByTagName("body")[0].UIPanel.SetSortKey(-1)
 		w.Doc.Deactivate()
 	}
 	return err
@@ -79,8 +61,9 @@ func (w *CommonWorkspace) CommonOpen() {
 
 func (w *CommonWorkspace) CommonClose() {
 	defer tracing.NewRegion("CommonWorkspace.CommonClose").End()
-	w.UiMan.DisableUpdate()
 	w.Doc.Deactivate()
+	// Closing from a palette can skip the final paint pass entirely.
+	w.UiMan.Suspend()
 }
 
 func (w *CommonWorkspace) Focus() {
@@ -97,6 +80,78 @@ func (w *CommonWorkspace) Blur() {
 
 func (w *CommonWorkspace) IsFocusedOnInput() bool {
 	return w.UiMan.Group.IsFocusedOnInput()
+}
+
+// PrepareForClose commits the last edit through the normal blur handlers.
+// A workspace with a nested dialog can return a function to resume it.
+func (w *CommonWorkspace) PrepareForClose() func() {
+	if w.UiMan.Group.IsFocusedOnInput() {
+		w.UiMan.Group.ClearFocus()
+	}
+	return nil
+}
+
+// TypeIcon returns the Material Icons glyph shared by Content, the Stage shelf and the asset selector.
+func TypeIcon(name string) string {
+	switch name {
+	case "Mesh":
+		return "\ue9fe"
+	case "Material":
+		return "\ue3a5"
+	case "Music", "Sound":
+		return "\ue405"
+	case "Texture":
+		return "\ue3f4"
+	case "SVG":
+		return "\ue574" // Geometric shapes
+	case "Html", "Kui", "Css", "Shader", "Spv":
+		return "\ue86f"
+	case "Stage":
+		return "\ue564"
+	case "Terrain":
+		return "\ue3f7"
+	case "Font":
+		return "\ue262"
+	default:
+		return "\ue24d"
+	}
+}
+
+// PositionTooltip keeps a measured tooltip beside the pointer, clear of the
+// window edges and status bar.
+func PositionTooltip(tooltip *ui.UI) {
+	win := tooltip.Host().Window
+	p := win.Mouse.ScreenPosition()
+	layout := tooltip.Layout()
+	size := layout.PixelSize()
+	gapX, gapY, statusBarHeight := matrix.Float(win.ScalePixels(10)), matrix.Float(win.ScalePixels(20)), matrix.Float(win.ScalePixels(20))
+	x, y := p.X()+gapX, p.Y()+gapY
+	if x+size.Width() > matrix.Float(win.Width()) {
+		x = max(0, p.X()-size.Width()-gapX)
+	}
+	if y+size.Height()+statusBarHeight > matrix.Float(win.Height()) {
+		y = max(0, p.Y()-size.Height()-gapY)
+	}
+	layout.SetOffset(float32(x), float32(y))
+}
+
+// CommonShutdown tears down the workspace's UI document AND its UI manager.
+// Called by a workspace's Shutdown() implementation when the editor disables
+// the workspace at runtime. Embedding workspaces should drop any event
+// subscriptions before calling this.
+//
+// The UiMan.Shutdown call is critical: without it, a subsequent re-init
+// (when the workspace is re-enabled) would call UiMan.Init a second time,
+// adding a second host.UIUpdater callback for the same Manager. Two
+// concurrent updates would then race on the same Manager's iteration
+// slices and panic with index-out-of-range.
+func (w *CommonWorkspace) CommonShutdown() {
+	defer tracing.NewRegion("CommonWorkspace.CommonShutdown").End()
+	if w.Doc != nil {
+		w.Doc.Destroy()
+		w.Doc = nil
+	}
+	w.UiMan.Shutdown()
 }
 
 func (w *CommonWorkspace) Update(float64) {}

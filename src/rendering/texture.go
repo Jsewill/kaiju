@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* texture.go                                                                 */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -41,113 +11,22 @@ import (
 	"errors"
 	"image"
 	"image/draw"
-	"image/png"
+	"io"
+	"log/slog"
+	"runtime"
+	"strings"
+	"sync"
+	"uuid"
+
 	"kaijuengine.com/engine/assets"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
-	"strings"
-
-	"github.com/KaijuEngine/uuid"
-)
-
-/*
-	ASTC notes:
-	The header size is found here:  https://github.com/ARM-software/astc-encoder/blob/437f2423fede947a09086f28f547d1897bfe4546/Source/astc_toplevel.cpp#L177
-
-	The following struct denotes it:
-	struct astc_header
-	{
-		uint8_t magic[4];
-		uint8_t blockdim_x;
-		uint8_t blockdim_y;
-		uint8_t blockdim_z;
-		uint8_t xsize[3];			// x-size = xsize[0] + xsize[1] + xsize[2]
-		uint8_t ysize[3];			// x-size, y-size and z-size are given in texels;
-		uint8_t zsize[3];			// block count is inferred
-	};
-*/
-
-type TextureInputType int
-type TextureColorFormat int
-type TextureFilter = int
-type TextureMemType = int
-type TextureFileFormat = int
-type TextureDimensions = int
-
-const (
-	TextureInputTypeCompressedRgbaAstc4x4 TextureInputType = iota
-	TextureInputTypeCompressedRgbaAstc5x4
-	TextureInputTypeCompressedRgbaAstc5x5
-	TextureInputTypeCompressedRgbaAstc6x5
-	TextureInputTypeCompressedRgbaAstc6x6
-	TextureInputTypeCompressedRgbaAstc8x5
-	TextureInputTypeCompressedRgbaAstc8x6
-	TextureInputTypeCompressedRgbaAstc8x8
-	TextureInputTypeCompressedRgbaAstc10x5
-	TextureInputTypeCompressedRgbaAstc10x6
-	TextureInputTypeCompressedRgbaAstc10x8
-	TextureInputTypeCompressedRgbaAstc10x10
-	TextureInputTypeCompressedRgbaAstc12x10
-	TextureInputTypeCompressedRgbaAstc12x12
-	TextureInputTypeRgba8
-	TextureInputTypeRgb8
-	TextureInputTypeLuminance
-)
-
-const (
-	TextureColorFormatRgbaUnorm TextureColorFormat = iota
-	TextureColorFormatRgbUnorm
-	TextureColorFormatRgbaSrgb
-	TextureColorFormatRgbSrgb
-	TextureColorFormatLuminance
-)
-
-const (
-	TextureFilterLinear TextureFilter = iota
-	TextureFilterNearest
-	TextureFilterMax
-)
-
-const (
-	TextureMemTypeUnsignedByte TextureMemType = iota
-)
-
-const (
-	TextureFileFormatAstc TextureFileFormat = iota
-	TextureFileFormatPng
-	TextureFileFormatRaw
-)
-
-const (
-	bytesInPixel = 4
-	CubeMapSides = 6
-)
-
-const (
-	TextureDimensions2 TextureDimensions = iota
-	TextureDimensions1
-	TextureDimensions3
-	TextureDimensionsCube
-)
-
-const (
-	GenerateUniqueTextureKey = ""
+	"kaijuengine.com/rendering/textures"
 )
 
 type GPUImageWriteRequest struct {
 	Region matrix.Vec4i
 	Pixels []byte
-}
-
-type TextureData struct {
-	Mem            []byte
-	InternalFormat TextureInputType
-	Format         TextureColorFormat
-	Type           TextureMemType
-	Width          int
-	Height         int
-	InputType      TextureFileFormat
-	Dimensions     TextureDimensions
 }
 
 type transparencyReadState int
@@ -159,17 +38,22 @@ const (
 )
 
 type Texture struct {
+	atlasFormat string               // Mutable virtual atlas storage. Ordinary textures leave this empty.
+	stream      *streamImages        // Immutable links on the resident proxy of a streaming material.
+	blocks      *textures.BlockChain // immutable base level for CPU readback of cooked textures
+	rayImage    *rayImage
+	rayMask     *rayCoverage
+	TextureId
 	Key               string
 	TexturePixelCache []byte
-	RenderId          TextureId
-	Channels          int
 	Filter            int
-	MipLevels         int
-	Width             int
-	Height            int
-	CacheInvalid      bool
-	pendingData       *TextureData
+	pendingDataMutex  sync.Mutex
+	pendingData       *textures.TextureData
 	hasTransparency   transparencyReadState
+	grayView          bool
+	profileFilter     bool   // Vulkan upload supports linear filtering across mip levels.
+	contentRevision   uint64 // advanced when pixel writes are recorded for GPU consumption
+	cleanup           runtime.Cleanup
 }
 
 func TextureKeys(textures []*Texture) []string {
@@ -181,214 +65,38 @@ func TextureKeys(textures []*Texture) []string {
 	return keys
 }
 
-func ReadRawTextureData(mem []byte, inputType TextureFileFormat) TextureData {
-	defer tracing.NewRegion("rendering.ReadRawTextureData").End()
-	var res TextureData
-	res.InputType = inputType
-	switch inputType {
-	case TextureFileFormatAstc:
-		switch mem[4] {
-		case 4:
-			res.InternalFormat = TextureInputTypeCompressedRgbaAstc4x4
-		case 5:
-			switch mem[5] {
-			case 4:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc5x4
-			case 5:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc5x5
-			}
-		case 6:
-			switch mem[5] {
-			case 5:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc6x5
-			case 6:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc6x6
-			}
-		case 8:
-			switch mem[5] {
-			case 5:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc8x5
-			case 6:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc8x6
-			case 8:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc8x8
-			}
-		case 10:
-			switch mem[5] {
-			case 5:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc10x5
-			case 6:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc10x6
-			case 8:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc10x8
-			case 10:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc10x10
-			}
-		case 12:
-			switch mem[5] {
-			case 10:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc12x10
-			case 12:
-				res.InternalFormat = TextureInputTypeCompressedRgbaAstc12x12
-			}
-		}
-		res.Width = int(mem[9])
-		res.Width <<= 8
-		res.Width += int(mem[8])
-		res.Width <<= 8
-		res.Width += int(mem[7])
-		res.Height = int(mem[12])
-		res.Height <<= 8
-		res.Height += int(mem[11])
-		res.Height <<= 8
-		res.Height += int(mem[10])
-		res.Mem = mem[16:]
-		res.Format = TextureColorFormatRgbaUnorm
-		res.Type = TextureMemTypeUnsignedByte
-	case TextureFileFormatPng:
-		r := bytes.NewReader(mem)
-		if img, err := png.Decode(r); err == nil {
-			var mem []byte
-			switch pic := img.(type) {
-			case *image.RGBA:
-				mem = pic.Pix
-			//case *image.Paletted:
-			//	mem = pic.Pix
-			//case *image.NRGBA:
-			//	mem = pic.Pix
-			default:
-				b := img.Bounds()
-				dst := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
-				draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
-				mem = dst.Pix
-			}
-			res.Width = img.Bounds().Dx()
-			res.Height = img.Bounds().Dy()
-			res.InternalFormat = TextureInputTypeRgba8
-			res.Format = TextureColorFormatRgbaUnorm
-			res.Type = TextureMemTypeUnsignedByte
-			res.Mem = mem
-			//res.Mem = make([]byte, len(mem))
-			//byteWidth := res.Width * bytesInPixel
-			//for y := 0; y < res.Height; y++ {
-			//	from := y * byteWidth
-			//	to := (res.Height - y - 1) * byteWidth
-			//	copy(res.Mem[to:to+byteWidth], mem[from:from+byteWidth])
-			//}
-		}
-	case TextureFileFormatRaw:
-		res.Mem = mem[:]
-		res.Width = 0
-		res.Height = 0
-		res.InternalFormat = TextureInputTypeRgba8
-		res.Format = TextureColorFormatRgbaUnorm
-		res.Type = TextureMemTypeUnsignedByte
-	}
-	return res
-}
-
-func (t *Texture) createData(imgBuff []byte, overrideWidth, overrideHeight int, key string) TextureData {
-	inputType := TextureFileFormatRaw
-	// TODO:  Use the content system to pull the type from the key
-	if strings.HasSuffix(key, ".astc") {
-		inputType = TextureFileFormatAstc
-	} else if strings.HasSuffix(key, ".png") {
-		inputType = TextureFileFormatPng
-	} else if len(imgBuff) > 4 && imgBuff[0] == '\x89' && imgBuff[1] == 'P' && imgBuff[2] == 'N' && imgBuff[3] == 'G' {
-		inputType = TextureFileFormatPng
-	}
-	data := ReadRawTextureData(imgBuff, inputType)
-	if data.Width == 0 {
-		data.Width = overrideWidth
-	}
-	if data.Height == 0 {
-		data.Height = overrideHeight
-	}
-	return data
-}
-
-func (t *Texture) create(imgBuff []byte) {
-	data := t.createData(imgBuff, 0, 0, t.Key)
-	t.pendingData = &data
-	t.Width = data.Width
-	t.Height = data.Height
-}
-
-func NewTexture(assetDb assets.Database, key string, filter TextureFilter) (*Texture, error) {
+func NewTexture(assetDb assets.Database, key string, filter textures.Filter) (*Texture, error) {
 	defer tracing.NewRegion("rendering.NewTexture").End()
 	key = selectKey(key)
 	tex := &Texture{Key: key, Filter: filter}
-	if assetDb.Exists(key) {
-		if imgBuff, err := assetDb.Read(key); err != nil {
-			return nil, err
-		} else if len(imgBuff) == 0 {
-			return nil, errors.New("no data in texture")
-		} else {
-			tex.create(imgBuff)
-			return tex, nil
-		}
-	} else {
-		return nil, errors.New("texture does not exist")
+	if err := tex.Reload(assetDb); err != nil {
+		return nil, err
 	}
-}
-
-func (t *Texture) Reload(assetDb assets.Database) error {
-	t.RenderId = TextureId{}
-	if assetDb.Exists(t.Key) {
-		if imgBuff, err := assetDb.Read(t.Key); err != nil {
-			return err
-		} else if len(imgBuff) == 0 {
-			return errors.New("no data in texture")
-		} else {
-			t.create(imgBuff)
-			return nil
-		}
-	}
-	return errors.New("texture does not exist")
-}
-
-func (t *Texture) triedToReadTransparency() bool {
-	return t.hasTransparency != transparencyReadStateNone
-}
-
-func (t *Texture) ReadPendingDataForTransparency() bool {
-	if t.hasTransparency == transparencyReadStateFound {
-		return true
-	}
-	if t.triedToReadTransparency() || t.pendingData == nil {
-		return false
-	}
-	t.hasTransparency = transparencyReadStateRead
-	for i := 0; i < len(t.pendingData.Mem); i += 4 {
-		if t.pendingData.Mem[i] != 255 {
-			t.hasTransparency = transparencyReadStateFound
-			break
-		}
-	}
-	return t.hasTransparency == transparencyReadStateFound
-}
-
-func (t *Texture) DelayedCreate(device *GPUDevice) {
-	defer tracing.NewRegion("Texture.DelayedCreate").End()
-	if t.RenderId.IsValid() {
-		return
-	}
-	device.SetupTexture(t, t.pendingData)
-	t.pendingData = nil
-}
-
-func NewTextureFromImage(key string, data []byte, filter TextureFilter) (*Texture, error) {
-	defer tracing.NewRegion("rendering.NewTextureFromImage").End()
-	tex := &Texture{Key: key, Filter: filter}
-	tex.create(data)
 	return tex, nil
 }
 
-func NewTextureFromMemory(key string, data []byte, width, height int, filter TextureFilter) (*Texture, error) {
+func NewTextureFromImage(key string, data []byte, filter textures.Filter) (*Texture, error) {
+	defer tracing.NewRegion("rendering.NewTextureFromImage").End()
+	tex := &Texture{Key: key, Filter: filter}
+	if err := tex.create(data, textures.InferFileFormat(key, data)); err != nil {
+		return nil, err
+	}
+	return tex, nil
+}
+
+func NewTextureFromMemory(key string, data []byte, width, height int, filter textures.Filter) (*Texture, error) {
 	defer tracing.NewRegion("rendering.NewTextureFromMemory").End()
 	key = selectKey(key)
 	tex := &Texture{Key: key, Filter: filter}
-	tex.create(data)
+	// Explicitly sized raw RGBA can begin with arbitrary bytes, including
+	// an XML signature. Never parse those pixels as an SVG document.
+	format := textures.InferFileFormat(key, data)
+	if width > 0 && height > 0 && format == textures.FileFormatSVG {
+		format = textures.FileFormatRaw
+	}
+	if err := tex.create(data, format); err != nil {
+		return nil, err
+	}
 	if tex.Width == 0 {
 		tex.Width = width
 	}
@@ -398,14 +106,120 @@ func NewTextureFromMemory(key string, data []byte, width, height int, filter Tex
 	return tex, nil
 }
 
+func TexturePixelsFromAsset(assetDb assets.Database, key string) (textures.TextureData, error) {
+	defer tracing.NewRegion("rendering.TexturePixelsFromAsset").End()
+	key = selectKey(key)
+	if source, w, h, ok := svgSizeKey(key); ok {
+		raw, err := assetDb.Read(source)
+		if err != nil {
+			return textures.TextureData{}, err
+		}
+		return textures.ReadSVG(raw, w, h)
+	}
+	if textures.IsEmbeddedBaked(key) || strings.HasPrefix(key, textures.BakedData) {
+		var raw []byte
+		var err error
+		if id, ok := strings.CutPrefix(key, textures.BakedData); ok {
+			raw, err = assetDb.Read(id)
+		} else {
+			raw, err = textures.EmbeddedBaked(key)
+		}
+		if err != nil {
+			return textures.TextureData{}, err
+		}
+		return textures.ReadBaked(raw)
+	}
+	if assetDb.Exists(key) {
+		if imgBuff, err := assetDb.Read(key); err != nil {
+			return textures.TextureData{}, err
+		} else if len(imgBuff) == 0 {
+			return textures.TextureData{}, errors.New("no data in texture")
+		} else {
+			return textures.ReadImage(imgBuff, textures.InferFileFormat(key, imgBuff))
+		}
+	} else {
+		return textures.TextureData{}, errors.New("texture does not exist")
+	}
+}
+
+func (t *Texture) Reload(assetDb assets.Database) error {
+	defer tracing.NewRegion("Texture.Reload").End()
+	d, err := TexturePixelsFromAsset(assetDb, t.Key)
+	if err != nil {
+		return err
+	}
+	t.replacePixels(d)
+	return nil
+}
+
+func (t *Texture) replacePixels(d textures.TextureData) {
+	t.pendingDataMutex.Lock()
+	defer t.pendingDataMutex.Unlock()
+	t.TextureId = TextureId{Width: d.Width, Height: d.Height}
+	t.atlasFormat = ""
+	t.blocks = nil
+	t.grayView = false
+	t.profileFilter = false
+	t.hasTransparency = transparencyReadStateNone
+	t.pendingData = &d
+}
+
+func (t *Texture) ReadPendingDataForTransparency() bool {
+	defer tracing.NewRegion("Texture.ReadPendingDataForTransparency").End()
+	t.pendingDataMutex.Lock()
+	defer t.pendingDataMutex.Unlock()
+	if t.hasTransparency == transparencyReadStateFound {
+		return true
+	}
+	if t.hasTransparency != transparencyReadStateNone || t.pendingData == nil {
+		return false
+	}
+	t.hasTransparency = transparencyReadStateRead
+	if t.pendingData.InputType == textures.FileFormatKTX || t.pendingData.Format == textures.TextureColorFormatLuminance {
+		// Baked data and painted masks do not encode UI coverage.
+		return false
+	}
+	for i := 3; i < len(t.pendingData.Mem); i += 4 {
+		if t.pendingData.Mem[i] != 255 {
+			t.hasTransparency = transparencyReadStateFound
+			break
+		}
+	}
+	return t.hasTransparency == transparencyReadStateFound
+}
+
+func (t *Texture) SetPendingColorFormat(format textures.ColorFormat) {
+	t.pendingDataMutex.Lock()
+	if t.pendingData != nil {
+		t.pendingData.Format = format
+	}
+	t.pendingDataMutex.Unlock()
+}
+
+func (t *Texture) DelayedCreate(device *GPUDevice) {
+	defer tracing.NewRegion("Texture.DelayedCreate").End()
+	t.delayedCreate(device, nil)
+}
+
+func (t *Texture) DelayedCreateInBatch(device *GPUDevice, batch *TextureUploadBatch) {
+	defer tracing.NewRegion("Texture.DelayedCreateInBatch").End()
+	t.delayedCreate(device, batch)
+}
+
 func (t *Texture) ReadPixel(app *GPUApplication, x, y int) matrix.Color {
 	defer tracing.NewRegion("Texture.ReadPixel").End()
 	return app.FirstInstance().PrimaryDevice().TextureReadPixel(t, x, y)
 }
 
+// ReadAllPixels returns tightly packed texels in the device format, like ReadPixelRegion.
 func (t *Texture) ReadAllPixels(app *GPUApplication) ([]byte, error) {
 	defer tracing.NewRegion("Texture.ReadPixel").End()
 	return app.FirstInstance().PrimaryDevice().TextureRead(t)
+}
+
+func (t *Texture) ReadPixelRegion(app *GPUApplication, rect matrix.Vec4i) ([]byte, error) {
+	defer tracing.NewRegion("Texture.ReadPixelRegion").End()
+	return app.FirstInstance().PrimaryDevice().TextureReadRegion(t, rect)
 }
 
 func (t *Texture) WritePixels(device *GPUDevice, requests []GPUImageWriteRequest) {
@@ -413,35 +227,133 @@ func (t *Texture) WritePixels(device *GPUDevice, requests []GPUImageWriteRequest
 	device.TextureWritePixels(t, requests)
 }
 
-func (t Texture) Size() matrix.Vec2 {
-	return matrix.Vec2{float32(t.Width), float32(t.Height)}
+// WriteMask applies a tightly packed, one-byte-per-texel rectangle. The first
+// upload may still be waiting for the frame's texture budget when another
+// stroke arrives. In that case patch the pending pixels before submission.
+func (t *Texture) WriteMask(device *GPUDevice, rect image.Rectangle, pixels []byte) error {
+	t.pendingDataMutex.Lock()
+	defer t.pendingDataMutex.Unlock()
+	if rect.Empty() || !rect.In(image.Rect(0, 0, t.Width, t.Height)) || len(pixels) != rect.Dx()*rect.Dy() {
+		return errors.New("invalid mask update")
+	}
+	if d := t.pendingData; d != nil && d.Format == textures.TextureColorFormatLuminance {
+		for y := rect.Min.Y; y < rect.Max.Y; y++ {
+			copy(d.Mem[y*t.Width+rect.Min.X:], pixels[:rect.Dx()])
+			pixels = pixels[rect.Dx():]
+		}
+		return nil
+	}
+	if !t.grayView || !t.TextureId.IsValid() || device == nil {
+		return errors.New("mask texture unavailable")
+	}
+	t.WritePixels(device, []GPUImageWriteRequest{{
+		Region: matrix.Vec4i{int32(rect.Min.X), int32(rect.Min.Y), int32(rect.Dx()), int32(rect.Dy())},
+		Pixels: pixels,
+	}})
+	return nil
 }
 
-func (t *Texture) SetPendingDataDimensions(dim TextureDimensions) {
+// NewMaskTexture takes ownership of a complete grayscale upload. The cache
+// key can stay constant as the mask changes independently of saved assets.
+func NewMaskTexture(key string, width, height int, filter textures.Filter, pixels []byte) (*Texture, error) {
+	if width <= 0 || height <= 0 || len(pixels)/width != height || len(pixels)%width != 0 {
+		return nil, errors.New("invalid mask dimensions")
+	}
+	return &Texture{
+		Key: key, Filter: filter, TextureId: TextureId{Width: width, Height: height},
+		pendingData: &textures.TextureData{
+			Width: width, Height: height, Mem: pixels, InputType: textures.FileFormatPng,
+			Format: textures.TextureColorFormatLuminance, InternalFormat: textures.TextureInputTypeR8, Type: textures.TextureMemTypeUnsignedByte,
+		},
+	}, nil
+}
+
+func (t *Texture) Size() matrix.Vec2 {
+	return matrix.NewVec2(t.Width, t.Height)
+}
+
+func (t *Texture) SetPendingDataDimensions(dim textures.Dimensions) {
+	t.pendingDataMutex.Lock()
+	defer t.pendingDataMutex.Unlock()
 	if t.pendingData != nil {
 		t.pendingData.Dimensions = dim
 	}
 }
 
-func TexturePixelsFromAsset(assetDb assets.Database, key string) (TextureData, error) {
-	defer tracing.NewRegion("rendering.TexturePixelsFromAsset").End()
-	key = selectKey(key)
-	if assetDb.Exists(key) {
-		if imgBuff, err := assetDb.Read(key); err != nil {
-			return TextureData{}, err
-		} else if len(imgBuff) == 0 {
-			return TextureData{}, errors.New("no data in texture")
-		} else {
-			return ReadRawTextureData(imgBuff, TextureFileFormatPng), nil
-		}
+func readImageTextureData(mem []byte, inputType textures.TextureFileFormat, decode func(io.Reader) (image.Image, error)) textures.TextureData {
+	res := textures.TextureData{InputType: inputType}
+	img, err := decode(bytes.NewReader(mem))
+	if err != nil {
+		return res
+	}
+	bounds := img.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	if rgba, ok := img.(*image.RGBA); ok {
+		res.Mem = rgba.Pix
 	} else {
-		return TextureData{}, errors.New("texture does not exist")
+		dst := image.NewRGBA(image.Rect(0, 0, width, height))
+		draw.Draw(dst, dst.Bounds(), img, bounds.Min, draw.Src)
+		res.Mem = dst.Pix
+	}
+	res.Width = width
+	res.Height = height
+	res.InternalFormat = textures.TextureInputTypeRgba8
+	res.Format = textures.TextureColorFormatRgbaUnorm
+	res.Type = textures.TextureMemTypeUnsignedByte
+	return res
+}
+
+func (t *Texture) create(imgBuff []byte, format textures.TextureFileFormat) error {
+	data, err := textures.ReadImage(imgBuff, format)
+	if err != nil {
+		return err
+	}
+	t.pendingDataMutex.Lock()
+	t.pendingData = &data
+	t.hasTransparency = transparencyReadStateNone
+	t.pendingDataMutex.Unlock()
+	t.Width = data.Width
+	t.Height = data.Height
+	return nil
+}
+
+func (t *Texture) delayedCreate(device *GPUDevice, batch *TextureUploadBatch) {
+	if t.TextureId.IsValid() {
+		return
+	}
+	data := t.takePendingData()
+	if data == nil {
+		return
+	}
+	if batch != nil {
+		device.SetupTextureInBatch(t, data, batch)
+	} else {
+		if err := device.SetupTexture(t, data); err != nil {
+			slog.Error("Failed to upload texture", "texture", t.Key, "error", err)
+		}
 	}
 }
 
+func (t *Texture) takePendingData() *textures.TextureData {
+	t.pendingDataMutex.Lock()
+	defer t.pendingDataMutex.Unlock()
+	data := t.pendingData
+	t.pendingData = nil
+	return data
+}
+
+func (t *Texture) pendingDataSize() uintptr {
+	t.pendingDataMutex.Lock()
+	defer t.pendingDataMutex.Unlock()
+	if t.pendingData == nil {
+		return 0
+	}
+	return uintptr(len(t.pendingData.Mem))
+}
+
 func selectKey(req string) string {
-	if req == GenerateUniqueTextureKey {
-		return uuid.NewString()
+	if req == textures.GenerateUniqueTextureKey {
+		return uuid.NewV4().String()
 	}
 	return req
 }

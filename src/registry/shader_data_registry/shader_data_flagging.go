@@ -1,45 +1,16 @@
 /******************************************************************************/
 /* shader_data_flagging.go                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package shader_data_registry
 
 import (
-	"kaijuengine.com/rendering"
 	"reflect"
 	"unsafe"
+
+	"kaijuengine.com/rendering"
 )
 
 type StandardShaderDataFlags = uint32
@@ -50,6 +21,15 @@ const (
 	// bits at the extremes of the float will be truncated to 0 otherwise. By
 	// setting this bit (largest exponent bit 2^1) this issue can be prevented.
 	ShaderDataStandardFlagEnable = 1 << 30
+)
+
+// Outline groups let the selection outline separate selected objects that
+// overlap on screen, an outline is only drawn where the group changes. These
+// bits sit in the mantissa of the float the flags are packed into for the
+// g-buffer, so they can never turn it into a NaN or infinity.
+const (
+	ShaderDataStandardOutlineGroupShift = 8
+	ShaderDataStandardOutlineGroupMask  = StandardShaderDataFlags(0x7FFF) << ShaderDataStandardOutlineGroupShift
 )
 
 func findStandardShaderDataFlags(target rendering.DrawInstance) (reflect.Value, bool) {
@@ -106,6 +86,20 @@ func StandardShaderDataFlagsClear(target rendering.DrawInstance, flag StandardSh
 	}
 	flags := fieldVal.Interface().(StandardShaderDataFlags)
 	fieldVal.SetUint(uint64(flags &^ flag))
+	updateStandardShaderDataFlagEnableStatus(fieldVal)
+}
+
+// StandardShaderDataOutlineGroupSet replaces the outline group of the target,
+// only the lower bits of group that fit within the group mask are kept
+func StandardShaderDataOutlineGroupSet(target rendering.DrawInstance, group uint32) {
+	fieldVal, ok := findStandardShaderDataFlags(target)
+	if !ok {
+		return
+	}
+	flags := fieldVal.Interface().(StandardShaderDataFlags)
+	flags &^= ShaderDataStandardOutlineGroupMask
+	flags |= (group << ShaderDataStandardOutlineGroupShift) & ShaderDataStandardOutlineGroupMask
+	fieldVal.SetUint(uint64(flags))
 	updateStandardShaderDataFlagEnableStatus(fieldVal)
 }
 

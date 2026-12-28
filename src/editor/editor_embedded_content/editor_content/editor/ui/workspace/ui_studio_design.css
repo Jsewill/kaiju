@@ -1,0 +1,26 @@
+#dsPanel { height:100%; width:100%; }
+#dsPanel button { overflow:hidden; padding:0 4px; }
+#dsTools { padding:0 8px; width:100%; height:84px; border-bottom:1px solid var(--line); }
+#dsTools button, #dsPanel .dsRow button { flex:1; }
+#dsScroll { height:calc(100% - 84px); width:100%; overflow-y:auto; overflow-x:hidden; padding:0 6px; }
+#dsScroll .dsHidden { display:none; }
+#dsPanel .dsName { width:66px; }
+#dsPanel .dsRow input { flex:1; }
+#dsPanel .dsField .dsReset { width:22px; color:var(--subtle); }
+#dsPanel .dsHint { width:100%; height:42px; color:var(--subtle); font-size:12px; }
+#dsPanel .dsInfo { width:100%; height:23px; color:var(--text); font-size:12px; overflow:hidden; white-space:nowrap; }
+#dsPanel #dsScope { flex:2; color:var(--text); }
+#dsPanel #dsWidth { width:50px; }
+#dsPanel #dsLink { width:75px; }
+#dsPanel #dsReport { height:116px; font-size:12px; }
+#dsPanel #dsPage { flex:none; width:24px; }
+#dsPanel #dsTokenColor { flex:none; }
+#dsPanel #dsTrace { height:130px; font-size:12px; }
+#dsPanel #dsKeys { height:122px; font-size:12px; }
+#dsPanel #dsSeek { width:100%; }
+#dsRail { width:100%; height:18px; padding:0 6px; }
+#dsMarkers { position:relative; width:100%; height:16px; background-color:var(--edge); }
+#dsPanel #dsMarkers .dsMark { position:absolute; top:1px; width:12px; height:14px; margin-left:-6px; padding:0; border:1px solid var(--hot); border-radius:var(--radius); background-color:var(--red); }
+#dsPanel #dsMarkers .dsMark:hover { background-color:var(--hot); }
+#dsPanel .dsBody { width:100%; }
+#dsPanel .dsBottom { width:100%; height:12px; }

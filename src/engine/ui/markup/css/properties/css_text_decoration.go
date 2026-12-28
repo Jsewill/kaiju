@@ -1,51 +1,48 @@
 /******************************************************************************/
 /* css_text_decoration.go                                                     */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
-	"errors"
+	"fmt"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
+	"kaijuengine.com/matrix"
 )
 
-func (p TextDecoration) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
-	problems := []error{errors.New("TextDecoration not implemented")}
-
-	return problems[0]
+func (p TextDecoration) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
+	line, style := "none", "solid"
+	var color *matrix.Color
+	for _, v := range values {
+		switch v.Str {
+		case "none", "underline", "overline", "line-through":
+			line = v.Str
+		case "dotted", "solid":
+			style = v.Str
+		default:
+			c, err := paintColor(v, panel.ForegroundColor())
+			if err != nil {
+				return fmt.Errorf("unsupported text-decoration %q", v.Str)
+			}
+			color = &c
+		}
+	}
+	for _, l := range childLabels(elm) {
+		l.SetTextDecoration(line, style, color)
+	}
+	return nil
 }
+func (TextDecoration) Reset(_ *ui.Panel, e *document.Element, _ *engine.Host) error {
+	for _, l := range childLabels(e) {
+		l.SetTextDecoration("none", "solid", nil)
+	}
+	return nil
+}
+func (TextDecoration) StyleImpact() document.StyleImpact { return document.StyleImpactPaint }
+func init()                                              { PropertyMap["-webkit-text-decoration"] = TextDecoration{} }

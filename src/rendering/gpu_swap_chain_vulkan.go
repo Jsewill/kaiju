@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* gpu_swap_chain_vulkan.go                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -44,41 +14,55 @@ import (
 
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/gpu_types"
 	vk "kaijuengine.com/rendering/vulkan"
 	"kaijuengine.com/rendering/vulkan_const"
 )
 
+var errNoDrawable = errors.New("no drawable swapchain extent")
+
 func (g *GPUSwapChain) setupImpl(window RenderingContainer, inst *GPUApplicationInstance, device *GPUDevice) error {
+	pd := &device.PhysicalDevice
+	extent := g.SelectExtent(window, pd)
+	if extent.Width() <= 0 || extent.Height() <= 0 {
+		return errNoDrawable
+	}
+	request := device.PresentationStatus().Requested
+	presentMode, err := selectPresentMode(request, pd.PresentModes)
+	if err != nil {
+		return err
+	}
 	oldSwapChain := g.CopyAndReset()
 	if oldSwapChain.IsValid() {
 		defer oldSwapChain.Destroy(device)
 	}
-	pd := &device.PhysicalDevice
 	surfaceFormat := g.SelectSurfaceFormat(pd)
-	presentMode := g.SelectPresentMode(pd)
-	extent := g.SelectExtent(window, pd)
-	if extent.Width() <= 0 && extent.Height() <= 0 {
-		return fmt.Errorf("invalid extent supplied for swap chain: width=%d, height=%d", extent.Width(), extent.Height())
-	}
+	g.requested, g.presentMode = request, presentMode
 	capabilities := pd.SurfaceCapabilities
 	imgCount := capabilities.MinImageCount + 1
 	if capabilities.MaxImageCount > 0 && imgCount > capabilities.MaxImageCount {
 		imgCount = capabilities.MaxImageCount
+	}
+	imageUsage := gpu_types.ImageUsageColorAttachmentBit | gpu_types.ImageUsageTransferDstBit
+	if capabilities.SupportedUsageFlags&gpu_types.ImageUsageTransferSrcBit != 0 {
+		imageUsage |= gpu_types.ImageUsageTransferSrcBit
+	} else {
+		slog.Warn("swap chain does not support transfer source usage; screenshots from the presented image will not be available")
 	}
 	vkSurface := vk.Surface(inst.Surface.handle)
 	info := vk.SwapchainCreateInfo{
 		SType:            vulkan_const.StructureTypeSwapchainCreateInfo,
 		Surface:          vkSurface,
 		MinImageCount:    min(uint32(maxFramesInFlight), imgCount),
-		ImageFormat:      gpuFormatToVulkan[surfaceFormat.Format],
+		ImageFormat:      gpu_types.FormatToVulkan[surfaceFormat.Format],
 		ImageColorSpace:  vkColorSpace(surfaceFormat),
 		ImageArrayLayers: 1,
-		ImageUsage:       vk.ImageUsageFlags(vulkan_const.ImageUsageColorAttachmentBit | vulkan_const.ImageUsageTransferDstBit),
+		ImageUsage:       imageUsage.ToVulkan(),
 		CompositeAlpha:   compositeAlpha,
-		PresentMode:      gpuPresentModeToVulkan[presentMode],
+		PresentMode:      gpu_types.PresentModeToVulkan[presentMode],
 		Clipped:          vulkan_const.True,
-		OldSwapchain:     vk.Swapchain(oldSwapChain.handle),
-		PreTransform:     vulkan_const.SurfaceTransformFlagBits(capabilities.CurrentTransform),
+		OldSwapchain:     vk.Swapchain(oldSwapChain.Handle),
+		PreTransform:     swapChainPreTransform(capabilities),
 		ImageExtent: vk.Extent2D{
 			Width:  uint32(extent.Width()),
 			Height: uint32(extent.Height()),
@@ -100,23 +84,27 @@ func (g *GPUSwapChain) setupImpl(window RenderingContainer, inst *GPUApplication
 	//free_swap_chain_support_details(scs);
 	ld := &device.LogicalDevice
 	var swapChain vk.Swapchain
-	if res := vk.CreateSwapchain(vk.Device(ld.handle), &info, nil, &swapChain); res != vulkan_const.Success {
-		slog.Error("Failed to create swap chain")
-		return errors.New("failed to create swap chain")
+	if res := vk.CreateSwapchain(vk.Device(ld.Handle), &info, nil, &swapChain); res != vulkan_const.Success {
+		return fmt.Errorf("create Vulkan swapchain: %v", res)
 	}
-	g.handle = unsafe.Pointer(swapChain)
-	device.LogicalDevice.dbg.track(g.handle)
+	g.Handle = unsafe.Pointer(swapChain)
+	device.LogicalDevice.dbg.track(g.Handle)
 	var swapImgCount uint32
 
-	vk.GetSwapchainImages(vk.Device(ld.handle), vk.Swapchain(g.handle), &swapImgCount, nil)
-	g.Images = make([]TextureId, swapImgCount)
-	swapImageList := make([]vk.Image, swapImgCount)
-	for i := uint32(0); i < swapImgCount; i++ {
-		swapImageList[i] = vk.Image(g.Images[i].Image.handle)
+	res := vk.GetSwapchainImages(vk.Device(ld.Handle), swapChain, &swapImgCount, nil)
+	if res != vulkan_const.Success || swapImgCount == 0 || swapImgCount > maxFramesInFlight {
+		g.destroyImpl(device)
+		return fmt.Errorf("invalid Vulkan swapchain image count %d (result %v)", swapImgCount, res)
 	}
-	vk.GetSwapchainImages(vk.Device(ld.handle), vk.Swapchain(g.handle), &swapImgCount, &swapImageList[0])
+	swapImageList := make([]vk.Image, swapImgCount)
+	res = vk.GetSwapchainImages(vk.Device(ld.Handle), swapChain, &swapImgCount, &swapImageList[0])
+	if res != vulkan_const.Success || swapImgCount == 0 {
+		g.destroyImpl(device)
+		return fmt.Errorf("get Vulkan swapchain images: %v", res)
+	}
+	g.Images = make([]TextureId, swapImgCount)
 	for i := range swapImgCount {
-		g.Images[i].Image.handle = unsafe.Pointer(swapImageList[i])
+		g.Images[i].Image.Handle = unsafe.Pointer(swapImageList[i])
 		g.Images[i].Width = int(extent.Width())
 		g.Images[i].Height = int(extent.Height())
 		g.Images[i].LayerCount = 1
@@ -127,10 +115,20 @@ func (g *GPUSwapChain) setupImpl(window RenderingContainer, inst *GPUApplication
 	return nil
 }
 
+// Android draws in native window coordinates, including on devices whose
+// display panel is mounted sideways. Let the compositor rotate that image.
+func swapChainPreTransform(c gpu_types.SurfaceCapabilities) vulkan_const.SurfaceTransformFlagBits {
+	preferred := preTransform(gpu_types.SwapChainSupportDetails{Capabilities: c})
+	if preferred&c.SupportedTransforms.ToVulkan() != 0 {
+		return vulkan_const.SurfaceTransformFlagBits(preferred)
+	}
+	return vulkan_const.SurfaceTransformFlagBits(c.CurrentTransform.ToVulkan())
+}
+
 func (g *GPUSwapChain) setupImageViewsImpl(device *GPUDevice) error {
 	defer tracing.NewRegion("Vulkan.createImageViews").End()
 	for i := range g.Images {
-		err := device.LogicalDevice.CreateImageView(&g.Images[i], GPUImageAspectColorBit, GPUImageViewType2d)
+		err := device.LogicalDevice.CreateImageView(&g.Images[i], gpu_types.ImageAspectColorBit, gpu_types.ImageViewType2d)
 		if err != nil {
 			slog.Error("Failed to create image views")
 			return err
@@ -143,14 +141,14 @@ func (g *GPUSwapChain) createColorImpl(device *GPUDevice) error {
 	defer tracing.NewRegion("GPUSwapChain.createColorImpl").End()
 	slog.Info("creating swap chain color resources")
 	colorFormat := g.Images[0].Format
-	err := device.CreateImage(&g.Color, GPUMemoryPropertyDeviceLocalBit,
+	err := device.CreateImage(&g.Color, gpu_types.MemoryPropertyDeviceLocalBit,
 		GPUImageCreateRequest{
-			ImageType:   GPUImageType2d,
+			ImageType:   gpu_types.ImageType2d,
 			MipLevels:   uint32(1),
 			ArrayLayers: uint32(1),
 			Format:      colorFormat,
-			Tiling:      GPUImageTilingOptimal,
-			Usage:       GPUImageUsageTransientAttachmentBit | GPUImageUsageColorAttachmentBit,
+			Tiling:      gpu_types.ImageTilingOptimal,
+			Usage:       gpu_types.ImageUsageTransientAttachmentBit | gpu_types.ImageUsageColorAttachmentBit,
 			Samples:     device.PhysicalDevice.MaxUsableSampleCount(),
 			Extent: matrix.Vec3i{
 				g.Extent.Width(),
@@ -162,21 +160,21 @@ func (g *GPUSwapChain) createColorImpl(device *GPUDevice) error {
 		return err
 	}
 	return device.LogicalDevice.CreateImageView(&g.Color,
-		GPUImageAspectColorBit, GPUImageViewType2d)
+		gpu_types.ImageAspectColorBit, gpu_types.ImageViewType2d)
 }
 
 func (g *GPUSwapChain) createDepthImpl(device *GPUDevice) error {
 	defer tracing.NewRegion("GPUSwapChain.createDepthImpl").End()
 	slog.Info("creating vulkan depth resources")
 	fmt := device.PhysicalDevice.FindSupportedFormat(depthFormatCandidates(),
-		GPUImageTilingOptimal, GPUFormatFeatureDepthStencilAttachmentBit)
-	err := device.CreateImage(&g.Depth, GPUMemoryPropertyDeviceLocalBit, GPUImageCreateRequest{
-		ImageType:   GPUImageType2d,
+		gpu_types.ImageTilingOptimal, gpu_types.FormatFeatureDepthStencilAttachmentBit)
+	err := device.CreateImage(&g.Depth, gpu_types.MemoryPropertyDeviceLocalBit, GPUImageCreateRequest{
+		ImageType:   gpu_types.ImageType2d,
 		MipLevels:   uint32(1),
 		ArrayLayers: uint32(1),
 		Format:      fmt,
-		Tiling:      GPUImageTilingOptimal,
-		Usage:       GPUImageUsageFlags(GPUImageUsageDepthStencilAttachmentBit.toVulkan()),
+		Tiling:      gpu_types.ImageTilingOptimal,
+		Usage:       gpu_types.ImageUsageFlags(gpu_types.ImageUsageDepthStencilAttachmentBit.ToVulkan()),
 		Samples:     device.PhysicalDevice.MaxUsableSampleCount(),
 		Extent: matrix.Vec3i{
 			g.Extent.Width(),
@@ -188,33 +186,29 @@ func (g *GPUSwapChain) createDepthImpl(device *GPUDevice) error {
 		return err
 	}
 	return device.LogicalDevice.CreateImageView(&g.Depth,
-		GPUImageAspectDepthBit, GPUImageViewType2d)
+		gpu_types.ImageAspectDepthBit, gpu_types.ImageViewType2d)
 }
 
 func (g *GPUSwapChain) destroyImpl(device *GPUDevice) {
 	defer tracing.NewRegion("GPUSwapChain.destroyImpl").End()
-	vkDevice := vk.Device(device.LogicalDevice.handle)
+	vkDevice := vk.Device(device.LogicalDevice.Handle)
 	dbg := &device.LogicalDevice.dbg
-	for i := range g.renderFinishedSemaphores {
-		vk.DestroySemaphore(vkDevice, vk.Semaphore(g.renderFinishedSemaphores[i].handle), nil)
-		dbg.remove(g.renderFinishedSemaphores[i].handle)
-	}
+	g.resetSyncObjects(device)
 	for i := range g.FrameBuffers {
-		vk.DestroyFramebuffer(vkDevice, vk.Framebuffer(g.FrameBuffers[i].handle), nil)
-		dbg.remove(g.FrameBuffers[i].handle)
+		vk.DestroyFramebuffer(vkDevice, vk.Framebuffer(g.FrameBuffers[i].Handle), nil)
+		dbg.remove(g.FrameBuffers[i].Handle)
 		g.FrameBuffers[i].Reset()
 	}
 	for i := range g.Images {
-		vk.DestroyImageView(vkDevice, vk.ImageView(g.Images[i].View.handle), nil)
-		dbg.remove(g.Images[i].View.handle)
+		vk.DestroyImageView(vkDevice, vk.ImageView(g.Images[i].View.Handle), nil)
+		dbg.remove(g.Images[i].View.Handle)
 		g.Images[i].View.Reset()
 	}
 	if g.IsValid() {
-		vk.DestroySwapchain(vkDevice, vk.Swapchain(g.handle), nil)
-		dbg.remove(g.handle)
+		vk.DestroySwapchain(vkDevice, vk.Swapchain(g.Handle), nil)
+		dbg.remove(g.Handle)
 		g.Reset()
 	}
-	g.renderFinishedSemaphores = g.renderFinishedSemaphores[:0]
 	g.FrameBuffers = g.FrameBuffers[:0]
 	g.Images = g.Images[:0]
 }
@@ -222,20 +216,22 @@ func (g *GPUSwapChain) destroyImpl(device *GPUDevice) {
 func (g *GPUSwapChain) createFrameBufferImpl(device *GPUDevice) error {
 	defer tracing.NewRegion("GPUSwapChain.createFrameBufferImpl").End()
 	slog.Info("creating vulkan swap chain frame buffer")
-	g.FrameBuffers = make([]GPUFrameBuffer, len(g.Images))
+	g.FrameBuffers = make([]gpu_types.FrameBuffer, len(g.Images))
 	var err error
 	for i := range g.FrameBuffers {
-		attachments := []GPUImageView{g.Color.View, g.Depth.View, g.Images[i].View}
+		attachments := []gpu_types.ImageView{g.Color.View, g.Depth.View, g.Images[i].View}
 		g.FrameBuffers[i], err = device.CreateFrameBuffer(
 			g.renderPass, attachments,
 			g.Extent.Width(), g.Extent.Height())
+		if err != nil {
+			return err
+		}
 	}
-	return err
+	return nil
 }
 
 func (g *GPUSwapChain) setupSyncObjectsImpl(device *GPUDevice) error {
-	defer tracing.NewRegion("GPUSwapChain.setupSyncObjectsImpl")
-	var err error
+	defer tracing.NewRegion("GPUSwapChain.setupSyncObjectsImpl").End()
 	dbg := &device.LogicalDevice.dbg
 	sInfo := vk.SemaphoreCreateInfo{
 		SType: vulkan_const.StructureTypeSemaphoreCreateInfo,
@@ -244,27 +240,29 @@ func (g *GPUSwapChain) setupSyncObjectsImpl(device *GPUDevice) error {
 		SType: vulkan_const.StructureTypeFenceCreateInfo,
 		Flags: vk.FenceCreateFlags(vulkan_const.FenceCreateSignaledBit),
 	}
-	vkDevice := vk.Device(device.LogicalDevice.handle)
+	vkDevice := vk.Device(device.LogicalDevice.Handle)
 	swapImgCount := len(g.Images)
-	g.renderFinishedSemaphores = make([]GPUSemaphore, swapImgCount)
+	g.renderFinishedSemaphores = make([]gpu_types.Semaphore, swapImgCount)
 	for i := range swapImgCount {
 		var imgSemaphore vk.Semaphore
 		var fence vk.Fence
-		if vk.CreateSemaphore(vkDevice, &sInfo, nil, &imgSemaphore) != vulkan_const.Success || vk.CreateFence(vkDevice, &fInfo, nil, &fence) != vulkan_const.Success {
-			slog.Error("Failed to create semaphores")
-			return errors.New("failed to create semaphores")
+		if vk.CreateSemaphore(vkDevice, &sInfo, nil, &imgSemaphore) != vulkan_const.Success {
+			return errors.New("failed to create image semaphore")
 		}
 		dbg.track(unsafe.Pointer(imgSemaphore))
+		g.imageSemaphores[i].Handle = unsafe.Pointer(imgSemaphore)
+		if vk.CreateFence(vkDevice, &fInfo, nil, &fence) != vulkan_const.Success {
+			return errors.New("failed to create render fence")
+		}
 		dbg.track(unsafe.Pointer(fence))
-		g.imageSemaphores[i].handle = unsafe.Pointer(imgSemaphore)
-		g.renderFences[i].handle = unsafe.Pointer(fence)
+		g.renderFences[i].Handle = unsafe.Pointer(fence)
 		var finishedSemaphore vk.Semaphore
 		if vk.CreateSemaphore(vkDevice, &sInfo, nil, &finishedSemaphore) != vulkan_const.Success {
 			slog.Error("Failed to create render finished semaphores")
 			return errors.New("failed to create render finished semaphores")
 		}
 		dbg.track(unsafe.Pointer(finishedSemaphore))
-		g.renderFinishedSemaphores[i].handle = unsafe.Pointer(finishedSemaphore)
+		g.renderFinishedSemaphores[i].Handle = unsafe.Pointer(finishedSemaphore)
 	}
-	return err
+	return nil
 }

@@ -1,78 +1,81 @@
 /******************************************************************************/
 /* html_element.go                                                            */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package document
 
 import (
-	"kaijuengine.com/engine"
-	"kaijuengine.com/engine/systems/events"
-	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/matrix"
 	"slices"
 	"strings"
 	"weak"
 
 	"golang.org/x/net/html"
+	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/systems/events"
+	"kaijuengine.com/engine/ui"
+	"kaijuengine.com/engine/ui/markup/css/style"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/windowing"
 )
 
 type Element struct {
-	Type       html.NodeType
-	Data       string
-	namespace  string
-	attr       []html.Attribute
-	UI         *ui.UI
-	UIPanel    *ui.Panel
-	Parent     weak.Pointer[Element]
-	Children   []*Element
-	Stylizer   ElementLayoutStylizer
-	UIEventIds [ui.EventTypeEnd][]events.Id
+	inlineSource string
+	inlineRules  []style.Rule
+	Type         html.NodeType
+	Data         string
+	namespace    string
+	inlineSVG    string
+	attr         []html.Attribute
+	UI           *ui.UI
+	UIPanel      *ui.Panel
+	Parent       weak.Pointer[Element]
+	Children     []*Element
+	// Generated boxes are UI children, never authored/queryable DOM children.
+	Generated             [2]*Element
+	GeneratedOwner        weak.Pointer[Element]
+	doc                   weak.Pointer[Document]
+	dependents            map[*Element]style.RuleInvoke
+	observed, sourceState style.RuleInvoke
+	cursor                *windowing.CSSCursor
+	cursorBound           bool
+	formattedText         string
+	hasFormattedText      bool
+	progressParts         [2]*Element
+	Stylizer              ElementLayoutStylizer
+	UIEventIds            [ui.EventTypeEnd][]events.Id
+	// classes caches the class attribute split on spaces while classesParsed
+	// is set. Every change to the class attribute refreshes it, so selector
+	// matching never splits it.
+	classes       []string
+	classesParsed bool
+	// collapsed is collapsedFrom, the Data last formatted, with its
+	// whitespace collapsed (see collapsedData).
+	collapsed     string
+	collapsedFrom string
 }
 
+// ClassList returns a copy of the element's class list (see Classes).
 func (e *Element) ClassList() []string {
+	return slices.Clone(e.Classes())
+}
+
+// Classes returns the class attribute split on spaces. The slice is shared
+// with the element, so don't modify it; ClassList returns a copy.
+func (e *Element) Classes() []string {
+	if e.classesParsed {
+		return e.classes
+	}
 	return strings.Split(e.Attribute("class"), " ")
 }
 
 func (e *Element) HasClass(class string) bool {
-	all := e.ClassList()
-	for i := range all {
-		if all[i] == class {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(e.Classes(), class)
+}
+
+func (e *Element) parseClasses() {
+	e.classes, e.classesParsed = strings.Split(e.Attribute("class"), " "), true
 }
 
 // SetAttribute sets an attribute on the HTML element. If the attribute key is
@@ -82,24 +85,54 @@ func (e *Element) HasClass(class string) bool {
 func (e *Element) SetAttribute(key, value string) {
 	if key == "class" {
 		e.SetClasses(strings.Split(value, " ")...)
-	} else {
-		found := false
-		for i := 0; i < len(e.attr) && !found; i++ {
-			if e.attr[i].Key == key {
-				found = true
-				e.attr[i].Val = value
-			}
+		return
+	}
+	e.markStylesStale(key)
+	e.setAttribute(key, value)
+}
+
+// setAttribute sets an attribute other than class, leaving the document's
+// styles to the caller.
+func (e *Element) setAttribute(key, value string) {
+	for i := range e.attr {
+		if e.attr[i].Key == key {
+			e.attr[i].Val = value
+			return
 		}
-		if !found {
-			e.attr = append(e.attr, html.Attribute{
-				Key: key,
-				Val: value,
-			})
+	}
+	e.attr = append(e.attr, html.Attribute{
+		Key: key,
+		Val: value,
+	})
+	e.detailsAttributeChanged(key)
+}
+
+func (e *Element) RemoveAttribute(key string) {
+	if e.HasAttribute(key) {
+		e.markStylesStale(key)
+		e.removeAttribute(key)
+	}
+}
+
+func (e *Element) removeAttribute(key string) {
+	for i := range e.attr {
+		if e.attr[i].Key == key {
+			e.attr = slices.Delete(e.attr, i, i+1)
+			if key == "class" {
+				e.parseClasses()
+			}
+			e.detailsAttributeChanged(key)
+			return
 		}
 	}
 }
 
 func (e *Element) SetClasses(classes ...string) {
+	e.markStylesStale("class")
+	e.setClasses(classes)
+}
+
+func (e *Element) setClasses(classes []string) {
 	const classKey = "class"
 	for i := range e.attr {
 		if e.attr[i].Key == classKey {
@@ -111,6 +144,22 @@ func (e *Element) SetClasses(classes ...string) {
 		Key: classKey,
 		Val: strings.Join(classes, " "),
 	})
+	e.parseClasses()
+}
+
+// markStylesStale tells the element's document that its attribute key is
+// changing without styles being applied, if the change can affect styles, so
+// the document's next restyle covers every element (see Document.restyle).
+func (e *Element) markStylesStale(key string) {
+	// Elements duplicated into a document can lack their own document link.
+	for p := e; p != nil; p = p.Parent.Value() {
+		if d := p.doc.Value(); d != nil {
+			if key == "style" || d.style.AttributeChangeScope(key) != style.ScopeNone {
+				d.stylesStale = true
+			}
+			return
+		}
+	}
 }
 
 func (d *Element) IndexOfChild(child *Element) int {
@@ -124,8 +173,8 @@ func (d *Element) IndexOfChild(child *Element) int {
 
 func (d Element) InnerLabel() *ui.Label {
 	if len(d.Children) > 0 {
-		if lbl := d.Children[0].UI.ToLabel(); lbl != nil {
-			return lbl
+		if child := d.Children[0].UI; child != nil && child.IsType(ui.ElementTypeLabel) {
+			return child.ToLabel()
 		}
 	}
 	return nil
@@ -152,7 +201,8 @@ func setChildTextBackgroundColor(elm *Element, color matrix.Color) {
 }
 
 func (e *Element) IsText() bool {
-	return e.Type == html.TextNode && (e.Parent.Value() == nil || e.Parent.Value().Data != "option")
+	parent := e.Parent.Value()
+	return e.Type == html.TextNode && (parent == nil || parent.Data != "option" && parent.Data != "textarea")
 }
 
 func (e *Element) IsButton() bool {
@@ -164,6 +214,10 @@ func (e *Element) IsInput() bool {
 	return e.Data == "input"
 }
 
+func (e *Element) IsTextArea() bool {
+	return e.Data == "textarea"
+}
+
 func (e *Element) IsImage() bool {
 	return e.Data == "img"
 }
@@ -172,8 +226,21 @@ func (e *Element) IsSelect() bool {
 	return e.Data == "select"
 }
 
+func (e *Element) IsProgress() bool {
+	return e.Data == "progress"
+}
+
 func (e *Element) IsSelectOption() bool {
-	return e.Data == "option"
+	// Must be an <option> ELEMENT, not a text node whose content happens to be
+	// the word "option" (html.Node stores tag name and text in the same .Data
+	// field). Misclassifying such text skipped its Label UI — leaving the label
+	// blank and nil-dereferencing when the subtree is cloned (e.g. a popover row
+	// proto whose label text is "option").
+	return e.Type == html.ElementNode && e.Data == "option"
+}
+
+func (e *Element) IsScript() bool {
+	return e.Type == html.ElementNode && e.Data == "script"
 }
 
 func NewHTML(htmlStr string) *Element {
@@ -194,7 +261,22 @@ func (e *Element) setParents(parent *Element) {
 	}
 }
 
-func toElement(node *html.Node) *Element {
+func toElement(node *html.Node) *Element { return toElementWithWhitespace(node, false) }
+
+func toElementWithWhitespace(node *html.Node, trimIndent bool) *Element {
+	if node.Data == "html" {
+		for _, attr := range node.Attr {
+			if attr.Key == "data-kaiju-trim-indent" {
+				trimIndent = true
+				break
+			}
+		}
+	}
+	switch node.Data {
+	case "pre", "textarea", "style", "script":
+		trimIndent = false
+	}
+
 	elm := &Element{
 		Type:      node.Type,
 		Data:      node.Data,
@@ -202,10 +284,32 @@ func toElement(node *html.Node) *Element {
 		attr:      node.Attr,
 		Children:  make([]*Element, 0),
 	}
+	elm.parseClasses()
 	elm.Stylizer = ElementLayoutStylizer{element: weak.Make(elm)}
+	if node.Namespace == "svg" && node.Data == "svg" {
+		// CSS and accessibility attributes belong to the authored root. The
+		// raster source contains its geometry and the original path subtree.
+		svg := *node
+		svg.Attr = nil
+		for _, a := range node.Attr {
+			if a.Key == "id" || a.Key == "class" || a.Key == "style" || a.Key == "role" || a.Key == "tabindex" || strings.HasPrefix(a.Key, "aria-") || strings.HasPrefix(a.Key, "data-") {
+				continue
+			}
+			svg.Attr = append(svg.Attr, a)
+		}
+		var source strings.Builder
+		if html.Render(&source, &svg) == nil {
+			elm.inlineSVG = source.String()
+		}
+	}
 	for c := node.FirstChild; c != nil; c = c.NextSibling {
-		if len(strings.TrimSpace(c.Data)) > 0 {
-			elm.Children = append(elm.Children, toElement(c))
+		// Editor templates address authored children by index. Their opt-in
+		// removes formatting-only indentation without losing inline spaces.
+		if trimIndent && c.Type == html.TextNode && strings.Contains(c.Data, "\n") && strings.TrimSpace(c.Data) == "" {
+			continue
+		}
+		if c.Type == html.TextNode || len(strings.TrimSpace(c.Data)) > 0 {
+			elm.Children = append(elm.Children, toElementWithWhitespace(c, trimIndent))
 		}
 	}
 	return elm
@@ -254,6 +358,15 @@ func (e *Element) Attribute(key string) string {
 	return ""
 }
 
+func (e *Element) HasAttribute(key string) bool {
+	for i := range e.attr {
+		if e.attr[i].Key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Element) FindElementById(id string) *Element {
 	if e.Attribute("id") == id {
 		return e
@@ -299,6 +412,13 @@ func (e *Element) Clone(parent *Element) *Element {
 		Type:      e.Type,
 		Data:      e.Data,
 		namespace: e.namespace,
+		inlineSVG: e.inlineSVG,
+		// The UI clone carries the live label. Preserve its formatting cache
+		// so the first restyle doesn't replace bound text with template data.
+		formattedText:    e.formattedText,
+		hasFormattedText: e.hasFormattedText,
+		classes:          e.classes,
+		classesParsed:    e.classesParsed,
 	}
 	elm.attr = append(elm.attr, e.attr...)
 	for i := range e.UIEventIds {
@@ -309,17 +429,44 @@ func (e *Element) Clone(parent *Element) *Element {
 		elm.Parent = weak.Make(parent)
 	}
 	var eParent *engine.Entity
-	if parent != nil {
+	if parent != nil && parent.UI != nil {
 		eParent = parent.UI.Entity()
 	}
-	elm.UI = e.UI.Clone(eParent)
-	if !elm.UI.IsType(ui.ElementTypeLabel) {
-		elm.UIPanel = elm.UI.ToPanel()
+	// Some elements intentionally have no UI (createUIElement returns early for
+	// select options), so mirror that here instead of nil-dereferencing e.UI /
+	// elm.UI when cloning a subtree that contains one (e.g. the MultiSelect
+	// popover rows). Children are still cloned so any UI-bearing descendants are
+	// reproduced.
+	if e.UI != nil {
+		elm.UI = e.UI.Clone(eParent)
+		if !elm.UI.IsType(ui.ElementTypeLabel) {
+			elm.UIPanel = elm.UI.ToPanel()
+		}
 	}
 	elm.Children = make([]*Element, 0, len(e.Children))
 	for i := range e.Children {
 		e.Children[i].Clone(elm)
 	}
-	elm.Stylizer = e.Stylizer.clone(elm)
+	e.Stylizer.cloneInto(elm)
+	if elm.UI != nil {
+		elm.UI.Layout().Stylizer = &elm.Stylizer
+	}
 	return elm
+}
+
+func (e *Element) InlineDeclarations(source string) []style.Rule {
+	if e.inlineSource != source {
+		e.inlineSource = source
+		e.inlineRules = style.Inline(source)
+	}
+	return e.inlineRules
+}
+
+// The HTML element can be boxless or attached to a game panel.
+func (e *Element) IsStyleRoot() bool {
+	if e == nil || e.Type != html.ElementNode {
+		return false
+	}
+	p := e.Parent.Value()
+	return e.Data == "html" || p == nil || p.Type == html.DocumentNode
 }

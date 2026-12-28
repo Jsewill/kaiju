@@ -1,53 +1,23 @@
 /******************************************************************************/
 /* project_file_system.go                                                     */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package project_file_system
 
 import (
 	"errors"
-	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
+	"sync/atomic"
+
+	"kaijuengine.com/platform/profiler/tracing"
 )
 
 const (
 	gitignoreStub = "!*.gitignore\n"
-	configFileExt = ".json"
 )
 
 var (
@@ -61,37 +31,14 @@ var (
 	baseStructure = append([]string{
 		DatabaseFolder,
 		ContentFolder,
-		ContentConfigFolder,
 		SrcFolder,
 		StockFolder,
+		EditorCache,
 		DebugFolder,
 	}, srcFolders...)
-	contentStructure = []string{
-		ContentAudioFolder,
-		ContentMusicFolder,
-		ContentSoundFolder,
-		ContentFontFolder,
-		ContentMeshFolder,
-		ContentUiFolder,
-		ContentHtmlFolder,
-		ContentCssFolder,
-		ContentTableFolder,
-		ContentTableOfContentsFolder,
-		ContentRenderFolder,
-		ContentMaterialFolder,
-		ContentShaderFolder,
-		ContentParticlesFolder,
-		ContentRenderPassFolder,
-		ContentShaderPipelineFolder,
-		ContentSpvFolder,
-		ContentStageFolder,
-		ContentTemplateFolder,
-		ContentTextureFolder,
-	}
 	coreRequiredFolders = []string{
 		DatabaseFolder,
 		ContentFolder,
-		ContentConfigFolder,
 		StockFolder,
 	}
 )
@@ -106,6 +53,8 @@ var (
 // to the files within the project.
 type FileSystem struct {
 	*os.Root
+	fileLocks    sync.Map
+	activeEngine atomic.Pointer[activeEngine]
 }
 
 // New creates a new FileSystem that is rooted to the given project path. This
@@ -130,6 +79,18 @@ func New(rootPath string) (FileSystem, error) {
 // IsValid will return true if this project file system has been setup already.
 func (fs *FileSystem) IsValid() bool { return fs.Root != nil }
 
+func (fs *FileSystem) Lock(path string) {
+	mu := &sync.Mutex{}
+	m, _ := fs.fileLocks.LoadOrStore(path, mu)
+	m.(*sync.Mutex).Lock()
+}
+
+func (fs *FileSystem) Unlock(path string) {
+	if m, ok := fs.fileLocks.Load(path); ok {
+		m.(*sync.Mutex).Unlock()
+	}
+}
+
 // SetupStructure goes through and ensure all the base folders are created for
 // the project. This will only create the folders if they do not yet exist.
 // Folders are often missing if pulling the project from version control, as
@@ -137,7 +98,7 @@ func (fs *FileSystem) IsValid() bool { return fs.Root != nil }
 // structure layout, please review the high level editor design documentation
 // in the
 // [README](https://github.com/KaijuEngine/kaiju/blob/master/src/editor/README.md).
-func (fs *FileSystem) SetupStructure() error {
+func (fs *FileSystem) SetupStructure(engineRoot string) error {
 	defer tracing.NewRegion("FileSystem.SetupStructure").End()
 	for i := range baseStructure {
 		if err := fs.Mkdir(baseStructure[i], os.ModePerm); err != nil {
@@ -149,34 +110,20 @@ func (fs *FileSystem) SetupStructure() error {
 			return err
 		}
 	}
-	for i := range contentStructure {
-		if err := fs.Mkdir(filepath.Join(ContentFolder, contentStructure[i]), os.ModePerm); err != nil {
-			return err
-		} else if err := fs.WriteFile(filepath.Join(ContentFolder, contentStructure[i], ".gitignore"), []byte(gitignoreStub), os.ModePerm); err != nil {
-			return err
-		}
-		if err := fs.Mkdir(filepath.Join(ContentConfigFolder, contentStructure[i]), os.ModePerm); err != nil {
-			return err
-		} else if err := fs.WriteFile(filepath.Join(ContentConfigFolder, contentStructure[i], ".gitignore"), []byte(gitignoreStub), os.ModePerm); err != nil {
-			return err
-		}
+	if err := fs.WriteFile(filepath.Join(ContentFolder, ".gitignore"), []byte(gitignoreStub), 0644); err != nil {
+		return err
 	}
 	if err := fs.WriteFile(ProjectConfigFile, []byte("{}"), os.ModePerm); err != nil {
 		return err
 	}
-	if err := fs.createCodeProject(); err != nil {
+	if err := fs.createCodeProject(engineRoot); err != nil {
 		return err
 	}
 	return fs.copyStockContent()
 }
 
-func (fs *FileSystem) TryUpgrade() error {
-	defer tracing.NewRegion("FileSystem.TryUpgrade").End()
-	slog.Info("deleting all previous Kaiju engine source code")
-	fs.RemoveAll(KaijuSrcFolder)
-	if err := fs.createCodeProject(); err != nil {
-		return err
-	}
+// RefreshStock updates editor-owned assets without regenerating project code.
+func (fs *FileSystem) RefreshStock() error {
 	return fs.copyStockContent()
 }
 
@@ -199,11 +146,6 @@ func (fs *FileSystem) EnsureDatabaseExists() error {
 	return nil
 }
 
-func (fs *FileSystem) HasEngineCode() bool {
-	s, err := fs.Stat(KaijuSrcFolder)
-	return err == nil && s.IsDir()
-}
-
 // ReadDir is a wrapper around [os.ReadDir] since [os.Root] doesn't provide an
 // interface to this function directly. This simply grabs the rooted directory
 // path and joins the name argument to it before forwarding to [os.ReadDir].
@@ -223,11 +165,10 @@ func (fs *FileSystem) FullPath(name string) string {
 // it will return the path as a relative path to the system, otherwise it will
 // return the path supplied.
 func (fs *FileSystem) NormalizePath(path string) string {
-	newPath := strings.TrimPrefix(filepath.ToSlash(path), filepath.ToSlash(fs.Name()))
-	if newPath != path {
-		newPath = strings.TrimPrefix(newPath, "/")
+	if rel, err := filepath.Rel(fs.Name(), path); err == nil && filepath.IsLocal(rel) {
+		return filepath.ToSlash(rel)
 	}
-	return newPath
+	return filepath.ToSlash(filepath.Clean(path))
 }
 
 // FileExists will return true if the file exists in the rooted file system

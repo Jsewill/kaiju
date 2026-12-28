@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* editor_plugins.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package editor
@@ -39,18 +9,39 @@ package editor
 import (
 	"bytes"
 	"image/png"
-	"kaijuengine.com/build"
-	"kaijuengine.com/editor/editor_embedded_content"
-	"kaijuengine.com/engine"
-	"kaijuengine.com/engine/assets"
-	"kaijuengine.com/platform/profiler/tracing"
 	"log/slog"
 	"reflect"
+	"strconv"
+
+	"kaijuengine.com/editor/editor_embedded_content"
+	"kaijuengine.com/editor/internal/updater"
+	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/assets"
+	"kaijuengine.com/engine/systems/console"
+	"kaijuengine.com/engine/systems/crashreport"
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/platform/windowing"
 )
 
 // EditorGame satisfies [bootstrap.GameInterface] and will allow the engine to
 // bootstrap the editor (as it would a game).
 type EditorGame struct{}
+
+func (EditorGame) CrashReporting() crashreport.Config {
+	if updater.Trial() {
+		return crashreport.Config{}
+	}
+	return editorCrashConfig()
+}
+func editorCrashConfig() crashreport.Config {
+	return crashreport.Config{Destination: crashreport.GitHub, Target: "KaijuEngine/kaiju",
+		Version: strconv.FormatFloat(EditorVersion, 'f', -1, 64), Hardware: true, Logs: true, Debug: true, Restart: true}
+}
+
+// Lighting profiles can change after the editor has opened its device.
+func (EditorGame) RayTracingPreview() bool { return true }
+
+func (EditorGame) AutomaticWindowScaling() bool { return true }
 
 func (EditorGame) PluginRegistry() []reflect.Type {
 	defer tracing.NewRegion("EditorGame.PluginRegistry").End()
@@ -63,14 +54,20 @@ func (EditorGame) ContentDatabase() (assets.Database, error) {
 
 func (EditorGame) Launch(host *engine.Host) {
 	defer tracing.NewRegion("EditorGame.Launch").End()
-	ed := &Editor{host: host}
+	ed := &Editor{
+		host:                   host,
+		sessionDisabledPlugins: map[string]struct{}{},
+	}
 	host.SetGame(ed)
 	if err := ed.settings.Load(); err != nil {
 		slog.Error("failed to load the settings for the editor", "error", err)
 	}
+	host.Window.Navigation.Mode = func() windowing.ScrollMode { return windowing.ScrollMode(ed.settings.TouchpadMode) }
+	ed.initializeActions()
+	ed.initializeMCP()
 	// goroutine
 	go func() {
-		data, err := host.AssetDatabase().Read("kiaju-icon.png")
+		data, err := host.AssetDatabase().Read("kaiju-icon.png")
 		if err != nil {
 			slog.Error("failed to read the editor application icon", "error", err)
 			return
@@ -85,6 +82,9 @@ func (EditorGame) Launch(host *engine.Host) {
 		})
 	}()
 	ed.UpdateSettings()
+	if !autoTestEnabled() {
+		ed.refreshTaskbar("")
+	}
 	ed.logging.Initialize(host, host.LogStream)
 	ed.history.Initialize(512)
 	ed.contentPreviewer.Initialize(ed)
@@ -92,11 +92,27 @@ func (EditorGame) Launch(host *engine.Host) {
 	// Wait 2 frames to blur so the UI is updated properly before being disabled
 	host.RunAfterFrames(2, func() {
 		ed.BlurInterface()
-		if build.Debug && engine.LaunchParams.AutoTest {
-			// Auto-test mode: create a temporary test project automatically
-			ed.createProject("AutoTest", "autotestproject", "")
-		} else {
-			ed.newProjectOverlay()
+		if updater.Trial() {
+			ed.launchTrial()
+			return
 		}
+		if autoTestEnabled() {
+			// Auto-test mode: create a temporary test project automatically
+			ed.createProject("AutoTest", "autotestproject", "", nil)
+			return
+		}
+		// validateCompiledPlugins inspects plugin.json vs the compiled-in
+		// editorPluginRegistry. On match it invokes the onResolved callback
+		// (newProjectOverlay) synchronously; on mismatch it shows a modal
+		// that owns the resolution flow and calls onResolved itself.
+		ed.validateCompiledPlugins(func() {
+			if path := engine.LaunchParams.OpenProject; path != "" {
+				ed.openProject(path, nil)
+				return
+			}
+			ed.newProjectOverlay()
+		})
 	})
+	console.For(host).OnOpen.Add(func() { ed.BlurInterface() })
+	console.For(host).OnClose.Add(func() { ed.FocusInterface() })
 }

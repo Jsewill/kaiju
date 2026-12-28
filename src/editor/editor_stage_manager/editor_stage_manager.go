@@ -1,44 +1,21 @@
 /******************************************************************************/
 /* editor_stage_manager.go                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package editor_stage_manager
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"slices"
+	"uuid"
+	"weak"
+
+	"kaijuengine.com/editor/authoring"
 	"kaijuengine.com/editor/codegen"
 	"kaijuengine.com/editor/codegen/entity_data_binding"
 	"kaijuengine.com/editor/editor_events"
@@ -49,51 +26,61 @@ import (
 	"kaijuengine.com/editor/project/project_file_system"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/assets"
-	"kaijuengine.com/engine/collision"
+	"kaijuengine.com/engine/geometry"
 	"kaijuengine.com/engine/stages"
+	"kaijuengine.com/engine/systems/crashreport"
 	"kaijuengine.com/engine/systems/events"
 	"kaijuengine.com/klib"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
 	"kaijuengine.com/registry/shader_data_registry"
 	"kaijuengine.com/rendering"
-	"kaijuengine.com/rendering/loaders/kaiju_mesh"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"reflect"
-	"slices"
-	"strings"
-	"weak"
-
-	"github.com/KaijuEngine/uuid"
+	"kaijuengine.com/rendering/textures"
 )
 
 // StageManager represents the current stage in the editor. It contains all of
 // the entities on the stage.
 type StageManager struct {
+	CameraViewport        [2]int
 	OnEntitySpawn         events.EventWithArg[*StageEntity]
 	OnEntityDestroy       events.EventWithArg[*StageEntity]
 	OnEntitySelected      events.EventWithArg[*StageEntity]
 	OnEntityDeselected    events.EventWithArg[*StageEntity]
 	OnEntityChangedParent events.EventWithArg[*StageEntity]
+	OnEntityLockChanged   events.EventWithArg[*StageEntity]
+	OnBindingsReplaced    events.EventWithArg[BindingReplacement]
+	OnTransformsChanged   events.Event // Discrete edits, including undo and redo.
 	stageId               string
 	stageName             string
+	savedContent          [sha256.Size]byte
 	host                  *engine.Host
 	editorUI              EditorUserInterface
 	history               *memento.History
 	entities              []*StageEntity
 	selected              []*StageEntity
-	worldBVH              *collision.BVH
+	nextPickID            uint32
+	pickIDToEntity        map[uint32]*StageEntity
+	worldBVH              *geometry.BVH
+	bulkLoading           bool
+	// Published before a mesh or its spatial proxy is assigned. Keep
+	// these queryable during placement without scanning indexed objects.
+	unindexed    map[*StageEntity]struct{}
+	markers      stageMarkers
+	spritePicks  map[*StageEntity]spritePick
+	bindingLoad  *BindingLoad
+	stageLoadErr error
 }
 
 // StageEntityEditorData is the structure holding all the uniquely identifiable
 // and linking data about the entity on this stage. That will include things
 // like content linkage, data bindings, etc.
 type StageEntityEditorData struct {
-	Bvh                   *collision.BVH
+	Bvh                   *geometry.BVH
+	WorldBvh              *geometry.BVH
 	Mesh                  *rendering.Mesh
+	SnapVertices          []matrix.Vec3
 	ShaderData            rendering.DrawInstance
+	PickingShaderData     rendering.DrawInstance
 	Description           stages.EntityDescription
 	PendingMaterialChange bool
 }
@@ -102,21 +89,71 @@ func (m *StageManager) Initialize(host *engine.Host, history *memento.History, e
 	m.host = host
 	m.history = history
 	m.editorUI = editorUI
+	m.SetMarkerDisplay(rendering.DefaultViewportDisplay())
 }
 
 func (m *StageManager) NewStage() {
 	defer tracing.NewRegion("StageManager.NewStage").End()
+	if m.stageImportLocked() {
+		return
+	}
 	m.Clear()
+	m.stageLoadErr = nil
 	m.history.Clear()
 	m.stageId = ""
+	m.savedContent = [sha256.Size]byte{}
+}
+
+func (m *StageManager) StageName() string {
+	if m.IsNew() {
+		return ""
+	}
+	return m.stageName
 }
 
 func (m *StageManager) IsNew() bool     { return m.stageId == "" }
 func (m *StageManager) StageId() string { return m.stageId }
 
+// VisitContentIDs visits the live values SaveStage uses. Data bindings are
+// rebuilt from the bound instances during save, not from the description.
+func (m *StageManager) VisitContentIDs(visit func(string) string) {
+	apply := func(id *string) {
+		if next := visit(*id); next != *id {
+			*id = next
+		}
+	}
+	apply(&m.stageId)
+	for _, entity := range m.entities {
+		desc := &entity.StageData.Description
+		apply(&desc.Mesh)
+		apply(&desc.TemplateId)
+		apply(&desc.Material)
+		for i := range desc.Textures {
+			apply(&desc.Textures[i])
+		}
+		for _, binding := range entity.dataBindings {
+			for _, field := range binding.Fields {
+				if field.IsContentId() {
+					id := binding.FieldString(field.Idx)
+					if next := visit(id); next != id {
+						binding.SetFieldByName(field.Name, next)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (m *StageManager) Entities() []*StageEntity {
+	return slices.Clone(m.entities)
+}
+
 func (m *StageManager) SetStageId(name string, cache *content_database.Cache) error {
 	defer tracing.NewRegion("StageManager.SetStageId").End()
-	newId := uuid.NewString()
+	if err := m.CheckStageReady(); err != nil {
+		return err
+	}
+	newId := uuid.NewV4().String()
 	if _, err := cache.Read(newId); err == nil {
 		return StageAlreadyExistsError{newId}
 	}
@@ -139,11 +176,26 @@ func (m *StageManager) List() []*StageEntity {
 
 func (m *StageManager) Selection() []*StageEntity { return m.selected }
 
+func (m *StageManager) SetEntityLocked(e *StageEntity, locked bool) {
+	defer tracing.NewRegion("StageManager.SetEntityLocked").End()
+	if e == nil || e.IsDeleted() || e.IsLocked() == locked {
+		return
+	}
+	if locked && m.IsSelected(e) {
+		m.DeselectEntity(e)
+	}
+	e.SetLocked(locked)
+	for _, icon := range m.markers.byEntity[e] {
+		icon.SetPickID(markerPickID(e))
+	}
+	m.OnEntityLockChanged.Execute(e)
+}
+
 // AddEntity will generate a new entity for the stage with a new random Id. It
-// will internally just call #AddEntityWithId
+// will internally just call [StageManager.AddEntityWithId].
 func (m *StageManager) AddEntity(name string, point matrix.Vec3) *StageEntity {
 	defer tracing.NewRegion("StageManager.AddEntity").End()
-	e := m.AddEntityWithId(uuid.NewString(), name, point)
+	e := m.AddEntityWithId(uuid.NewV4().String(), name, point)
 	return e
 }
 
@@ -154,34 +206,44 @@ func (m *StageManager) AttachEntityData(e *StageEntity, g codegen.GeneratedType)
 	return de
 }
 
-func (m *StageManager) duplicateEntity(target *StageEntity, proj *project.Project) (*StageEntity, error) {
-	defer tracing.NewRegion("StageManager.duplicateEntity").End()
-	desc := m.entityToDescription(target)
-	var newId func(d *stages.EntityDescription)
-	newId = func(d *stages.EntityDescription) {
-		d.Id = uuid.NewString()
-		for i := range d.Children {
-			newId(&d.Children[i])
-		}
-	}
-	newId(&desc)
-	return m.importEntityByDescription(m.host, proj, EntityToStageEntity(target.Parent), &desc)
-}
-
 // AddEntityWithId will create an entity for the stage with a specified Id
 // rather than generating one. This entity will have a #StageEntityData
 // automatically added to it as named data named "stage".
 func (m *StageManager) AddEntityWithId(id, name string, point matrix.Vec3) *StageEntity {
 	defer tracing.NewRegion("StageManager.AddEntityWithId").End()
+	e := m.newStageEntity(id, name, point)
+	m.publishEntity(e)
+	return e
+}
+
+// A detached entity has no host ID, picking entry, BVH membership or undo
+// record. It is safe to discard before it reaches publishEntity.
+func (m *StageManager) newStageEntity(id, name string, point matrix.Vec3) *StageEntity {
 	e := &StageEntity{}
 	e.Init(m.host.WorkGroup())
+	e.SetChildrenOrdered()
 	e.SetName(name)
 	e.StageData.Description.Id = id
 	e.Transform.SetPosition(point)
-	m.entities = append(m.entities, e)
 	e.AddNamedData("stage", e.StageData)
 	wm := weak.Make(m)
 	we := weak.Make(e)
+	e.OnActivate.Add(func() {
+		if e.StageData.ShaderData != nil {
+			e.StageData.ShaderData.Activate()
+		}
+		if e.StageData.PickingShaderData != nil {
+			e.StageData.PickingShaderData.Activate()
+		}
+	})
+	e.OnDeactivate.Add(func() {
+		if e.StageData.ShaderData != nil {
+			e.StageData.ShaderData.Deactivate()
+		}
+		if e.StageData.PickingShaderData != nil {
+			e.StageData.PickingShaderData.Deactivate()
+		}
+	})
 	e.OnDestroy.Add(func() {
 		sm := wm.Value()
 		if sm == nil {
@@ -190,65 +252,83 @@ func (m *StageManager) AddEntityWithId(id, name string, point matrix.Vec3) *Stag
 		if e.StageData.ShaderData != nil {
 			e.StageData.ShaderData.Destroy()
 		}
-		if e.StageData.Bvh != nil {
-			collision.RemoveAllLeavesMatchingTransform(&m.worldBVH, &e.Transform)
+		if e.StageData.PickingShaderData != nil {
+			e.StageData.PickingShaderData.Destroy()
 		}
 		se := we.Value()
 		sm.RemoveEntityBVH(se)
+		delete(sm.unindexed, se)
+		sm.unregisterPickID(se)
 		for i := range sm.entities {
 			if sm.entities[i] == se {
-				sm.entities = klib.RemoveUnordered(sm.entities, i)
+				sm.entities = slices.Delete(sm.entities, i, i+1)
 				return
 			}
 		}
 	})
+	return e
+}
+
+func (m *StageManager) publishEntity(e *StageEntity) {
+	m.host.SetEntityId(&e.Entity, engine.EntityId(e.StageData.Description.Id))
+	m.entities = append(m.entities, e)
+	if m.unindexed == nil {
+		m.unindexed = make(map[*StageEntity]struct{})
+	}
+	m.unindexed[e] = struct{}{}
+	m.AssignPickID(e)
 	m.history.Add(&objectSpawnHistory{
 		m: m,
 		e: e,
 	})
 	m.OnEntitySpawn.Execute(e)
-	return e
 }
 
-func (m *StageManager) DestroySelected() {
+func (m *StageManager) DestroySelected() error {
 	defer tracing.NewRegion("StageManager.DestroySelected").End()
 	if len(m.selected) == 0 {
-		return
+		return nil
 	}
-	m.history.BeginTransaction()
-	defer m.history.CommitTransaction()
 	sel := []*StageEntity{}
 	for _, e := range m.selected {
 		sel = klib.AppendUnique(sel, explodeEntityHierarchy(e)...)
 	}
-	m.ClearSelection()
 	h := &objectDeleteHistory{
 		m:        m,
 		entities: sel,
 	}
+	if err := h.planSilhouettes(); err != nil {
+		return err
+	}
+	m.history.BeginTransaction()
+	defer m.history.CommitTransaction()
+	m.ClearSelection()
 	m.history.Add(h)
 	// Being lazy (smart?), just calling Redo here to do the action
 	h.Redo()
+	return nil
 }
 
 func (m *StageManager) DuplicateSelected(proj *project.Project) {
 	defer tracing.NewRegion("StageManager.DuplicateSelected").End()
-	sel := slices.Clone(m.Selection())
+	if m.CheckStageReady() != nil {
+		return
+	}
+	entries := m.selectionEntries()
 	m.history.BeginTransaction()
 	defer m.history.CommitTransaction()
 	m.ClearSelection()
-	for _, e := range sel {
-		dup, err := m.duplicateEntity(e, proj)
-		if err != nil {
-			slog.Error("failed to duplicate entity", "error", err)
-			continue
-		}
-		m.history.Add(&objectSpawnHistory{
-			m: m,
-			e: dup,
-		})
+	for _, dup := range m.importSelection(entries, proj) {
 		m.SelectEntity(dup)
 	}
+}
+
+func (m *StageManager) DuplicateSelectionInPlace(proj *project.Project) []*StageEntity {
+	defer tracing.NewRegion("StageManager.DuplicateSelectionInPlace").End()
+	if proj == nil || m.CheckStageReady() != nil {
+		return nil
+	}
+	return m.importSelection(m.selectionEntries(), proj)
 }
 
 func (m *StageManager) LastSelected() *StageEntity {
@@ -290,29 +370,88 @@ func (m *StageManager) EntityById(id string) (*StageEntity, bool) {
 
 func (m *StageManager) SetEntityParent(child, parent *StageEntity) {
 	defer tracing.NewRegion("StageManager.SetEntityParent").End()
+	if child != nil && EntityToStageEntity(child.Parent) != parent {
+		m.PlaceEntityBefore(child, parent, nil)
+	}
+}
+
+// NextSibling follows the same order as the saved stage, including at the root.
+func (m *StageManager) NextSibling(child *StageEntity) *StageEntity {
+	if child == nil {
+		return nil
+	}
+	// Scan backwards so newly imported entities at the end cost one visit.
+	var next *StageEntity
+	for _, e := range slices.Backward(m.entities) {
+		if e == child {
+			return next
+		}
+		if e.Parent == child.Parent && !e.isDeleted {
+			next = e
+		}
+	}
+	return nil
+}
+
+// PlaceEntityBefore moves a subtree to a sibling slot. A nil parent means
+// the stage root and a nil sibling means the end of that parent's children.
+func (m *StageManager) PlaceEntityBefore(child, parent, before *StageEntity) {
+	if child == nil || child == before || child == parent ||
+		(parent != nil && parent.HasParent(&child.Entity)) ||
+		(before != nil && EntityToStageEntity(before.Parent) != parent) {
+		return
+	}
 	lastParent := EntityToStageEntity(child.Parent)
+	lastBefore := m.NextSibling(child)
+	if lastParent == parent && lastBefore == before {
+		return
+	}
 	if parent != nil {
 		child.SetParent(&parent.Entity)
+		var sibling *engine.Entity
+		if before != nil {
+			sibling = &before.Entity
+		}
+		moveBefore(parent.Children, &child.Entity, sibling)
 	} else {
 		child.SetParent(nil)
 	}
-	if parent != nil && parent.StageData.Bvh != nil {
-		m.RefitBVH(parent)
-	} else if child.StageData.Bvh != nil {
-		m.RefitBVH(child)
-	}
+	moveBefore(m.entities, child, before)
+	m.RefitBVH(child)
 	m.OnEntityChangedParent.Execute(child)
 	m.history.Add(&changeParentHistory{
 		m:          m,
 		e:          child,
 		prevParent: lastParent,
 		nextParent: parent,
+		prevBefore: lastBefore,
+		nextBefore: before,
 	})
+}
+
+func moveBefore[T any](items []*T, child, before *T) {
+	if before == nil && len(items) > 0 && items[len(items)-1] == child {
+		return
+	}
+	from, to := slices.Index(items, child), len(items)
+	if before != nil {
+		to = slices.Index(items, before)
+	}
+	if from < 0 || to < 0 {
+		return
+	}
+	if from < to {
+		to--
+	}
+	klib.SliceMove(items, from, to)
 }
 
 // Clear will destroy all entities that are managed by this stage manager.
 func (m *StageManager) Clear() {
 	defer tracing.NewRegion("StageManager.Clear").End()
+	if m.stageImportLocked() {
+		return
+	}
 	for i := len(m.entities) - 1; i >= 0; i-- {
 		m.OnEntityDestroy.Execute(m.entities[i])
 		m.host.DestroyEntity(&m.entities[i].Entity)
@@ -326,26 +465,76 @@ func (m *StageManager) Clear() {
 	// function is used right before a map load, so having a dirty entity list
 	// at that point is not good.
 	m.entities = klib.WipeSlice(m.entities)
+	m.markers.clear()
+	clear(m.spritePicks)
+	clear(m.pickIDToEntity)
+	m.nextPickID = 0
 	m.worldBVH = nil
+	clear(m.unindexed)
 }
 
-func (m *StageManager) RefitWorldBVH() { m.worldBVH.Refit() }
+func (m *StageManager) RefitWorldBVH() {
+	defer tracing.NewRegion("StageManager.RefitWorldBVH").End()
+	for _, e := range m.entities {
+		if e.isDeleted || e.StageData.Bvh == nil {
+			continue
+		}
+		e.StageData.Bvh.Refit()
+	}
+	m.worldBVH = m.worldBVH.Rebuild()
+}
 
-func (m *StageManager) AddBVH(bvh *collision.BVH, transform *matrix.Transform) {
+// Stage files often list instances in spatial order. Inserting them
+// individually can create a chain, with quadratic import time. Assemble
+// the proxy hierarchy once while retaining the handles used for edits.
+func (m *StageManager) finishWorldLoad() {
+	m.bulkLoading = false
+	leaves := make([]*geometry.BVH, 0, len(m.entities))
+	for _, e := range m.entities {
+		if e.isDeleted || e.StageData.Bvh == nil {
+			continue
+		}
+		var proxy *geometry.BVH
+		e.StageData.WorldBvh = geometry.AddSubBVH(&proxy, e.StageData.Bvh, &e.Transform)
+		leaves = append(leaves, proxy)
+		delete(m.unindexed, e)
+	}
+	m.worldBVH = geometry.BuildBVHFromLeaves(leaves)
+	if m.worldBVH == nil && len(leaves) > 0 {
+		// An invalid bound must not remove every other object's proxy.
+		for _, e := range m.entities {
+			if e.StageData.WorldBvh != nil {
+				e.StageData.WorldBvh = nil
+				m.AddBVH(e)
+			}
+		}
+	}
+}
+
+func (m *StageManager) AddBVH(e *StageEntity) {
 	defer tracing.NewRegion("StageManager.AddBVH").End()
-	cpy := collision.CloneBVH(bvh)
-	collision.AddSubBVH(&m.worldBVH, cpy, transform)
-	m.RefitWorldBVH()
+	if e == nil || e.StageData.Bvh == nil || m.bulkLoading {
+		return
+	}
+	if e.StageData.WorldBvh != nil {
+		m.RemoveEntityBVH(e)
+	}
+	e.StageData.WorldBvh = geometry.AddSubBVH(&m.worldBVH,
+		e.StageData.Bvh, &e.Transform)
+	delete(m.unindexed, e)
 }
-
-//func (m *StageManager) RemoveBVH(bvh *collision.BVH) {
-//	defer tracing.NewRegion("StageManager.RemoveBVH").End()
-//	collision.RemoveSubBVH(&m.worldBVH, bvh)
-//}
 
 func (m *StageManager) RemoveEntityBVH(e *StageEntity) {
 	defer tracing.NewRegion("StageManager.RemoveBVH").End()
-	collision.RemoveAllLeavesMatchingTransform(&m.worldBVH, &e.Transform)
+	if e == nil {
+		return
+	}
+	if e.StageData.WorldBvh != nil {
+		geometry.RemoveBVHNode(&m.worldBVH, e.StageData.WorldBvh)
+		e.StageData.WorldBvh = nil
+		return
+	}
+	geometry.RemoveAllLeavesMatchingTransform(&m.worldBVH, &e.Transform)
 }
 
 // entityToTemplate is a wrapper around [entityToDescription] so that the
@@ -357,148 +546,186 @@ func (m *StageManager) entityToTemplate(target *StageEntity) stages.EntityDescri
 	return desc
 }
 
+// Index children in stage order once per snapshot. Walking every entity
+// again for each parent made even flat stage reads quadratic.
+type stageHierarchy map[*engine.Entity][]*StageEntity
+
+func (m *StageManager) hierarchy() stageHierarchy {
+	h := make(stageHierarchy)
+	for _, e := range m.entities {
+		if !e.isDeleted {
+			h[e.Parent] = append(h[e.Parent], e)
+		}
+	}
+	return h
+}
+
 func (m *StageManager) entityToDescription(parent *StageEntity) stages.EntityDescription {
+	return m.hierarchy().describe(parent)
+}
+
+func (h stageHierarchy) describe(parent *StageEntity) stages.EntityDescription {
+	return h.description(parent, false)
+}
+
+func (h stageHierarchy) description(parent *StageEntity, compare bool) stages.EntityDescription {
 	desc := &parent.StageData.Description
+	if compare {
+		// A close check must not replace live descriptions or include
+		// runtime pointers that aren't part of the saved document.
+		snapshot := *desc
+		desc = &snapshot
+	}
 	desc.Name = parent.Name()
+	desc.Locked = parent.IsLocked()
 	desc.Position = parent.Transform.Position()
 	desc.Rotation = parent.Transform.Rotation()
 	desc.Scale = parent.Transform.Scale()
 	desc.DataBinding = make([]stages.EntityDataBinding, 0, len(parent.dataBindings))
-	desc.ShaderData = make([]stages.EntityDescriptionShaderDataField, 0)
+	desc.ShaderData = stages.DescribeShaderData(parent.StageData.ShaderData)
 	desc.RawDataBinding = make([]any, 0, len(parent.dataBindings))
-	desc.Children = make([]stages.EntityDescription, 0)
+	if parent.pendingBindings != nil {
+		desc.DataBinding = slices.Clone(parent.pendingBindings)
+	}
+	desc.Children = make([]stages.EntityDescription, 0, len(h[&parent.Entity]))
 	for _, d := range parent.dataBindings {
-		db := stages.EntityDataBinding{
-			RegistraionKey: d.Gen.RegisterKey,
-			Fields:         make(map[string]any),
-		}
-		for i := range d.Fields {
-			db.Fields[d.Fields[i].Name] = d.FieldValue(i)
-		}
-		desc.DataBinding = append(desc.DataBinding, db)
-		desc.RawDataBinding = append(desc.RawDataBinding, d.BoundData)
-	}
-	if parent.StageData.ShaderData != nil {
-		v := reflect.ValueOf(parent.StageData.ShaderData)
-		for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
-			v = v.Elem()
-		}
-		t := v.Type()
-		for i := range t.NumField() {
-			f := t.Field(i)
-			if f.Tag.Get("visible") == "false" {
-				continue
-			}
-			desc.ShaderData = append(desc.ShaderData, stages.EntityDescriptionShaderDataField{
-				Name:  f.Name,
-				Index: int32(i),
-				Value: v.Field(i).Interface(),
+		if d.BoundData == nil {
+			desc.DataBinding = append(desc.DataBinding, stages.EntityDataBinding{
+				RegistraionKey: d.UnresolvedKey,
+				Version:        d.Version,
+				Fields:         d.SavedFields(),
 			})
-		}
-	}
-	for _, e := range m.entities {
-		if e.isDeleted {
 			continue
 		}
-		if e.Parent == &parent.Entity {
-			m.entityToDescription(e)
-			desc.Children = append(desc.Children, e.StageData.Description)
+		db := stages.EntityDataBinding{
+			RegistraionKey: d.Gen.RegisterKey,
+			Version:        d.Version,
+			Fields:         d.SavedFields(),
+		}
+		desc.DataBinding = append(desc.DataBinding, db)
+		if !compare {
+			desc.RawDataBinding = append(desc.RawDataBinding, d.BoundData)
 		}
 	}
-	return parent.StageData.Description
+	for _, e := range h[&parent.Entity] {
+		desc.Children = append(desc.Children, h.description(e, compare))
+	}
+	return *desc
+}
+
+// Compare authored data directly. Undo positions include navigation and
+// selection, and ToMinimized assigns resource indices in map iteration order.
+func (m *StageManager) contentDigest() ([sha256.Size]byte, error) {
+	h := m.hierarchy()
+	if len(h[nil]) == 0 {
+		return [sha256.Size]byte{}, nil
+	}
+	hash := sha256.New()
+	enc := json.NewEncoder(hash)
+	for _, root := range h[nil] {
+		if err := enc.Encode(h.description(root, true)); err != nil {
+			return [sha256.Size]byte{}, err
+		}
+	}
+	return [sha256.Size]byte(hash.Sum(nil)), nil
+}
+
+func (m *StageManager) MarkContentSaved() {
+	m.savedContent, _ = m.contentDigest()
+}
+
+func (m *StageManager) HasUnsavedContent() bool {
+	if m.CheckStageReady() != nil {
+		return false // The initial import is still read-only.
+	}
+	current, err := m.contentDigest()
+	return err != nil || current != m.savedContent
 }
 
 func (m *StageManager) toStage() stages.Stage {
 	defer tracing.NewRegion("StageManager.toStage").End()
-	s := stages.Stage{Id: m.stageId}
-	rootCount := 0
-	for i := range m.entities {
-		if m.entities[i].isDeleted {
-			continue
-		}
-		if m.entities[i].IsRoot() {
-			rootCount++
-		}
-	}
-	s.Entities = make([]stages.EntityDescription, 0, rootCount)
-	for _, e := range m.entities {
-		if e.isDeleted {
-			continue
-		}
-		if e.IsRoot() {
-			m.entityToDescription(e)
-			s.Entities = append(s.Entities, e.StageData.Description)
-		}
+	h := m.hierarchy()
+	s := stages.Stage{Id: m.stageId, Entities: make([]stages.EntityDescription, 0, len(h[nil]))}
+	for _, root := range h[nil] {
+		s.Entities = append(s.Entities, h.describe(root))
 	}
 	return s
 }
 
 func (m *StageManager) SaveStage(cache *content_database.Cache, fs *project_file_system.FileSystem) error {
+	crashreport.Breadcrumb("Saving stage")
 	defer tracing.NewRegion("StageManager.SaveStage").End()
+	if err := m.CheckStageReady(); err != nil {
+		return err
+	}
 	s := m.toStage()
-	// TODO:  Run through the stage importer?
-	f, err := fs.Create(filepath.Join(project_file_system.ContentFolder,
-		project_file_system.ContentStageFolder, m.stageId))
+	data, err := json.Marshal(s.ToMinimized())
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if err := json.NewEncoder(f).Encode(s.ToMinimized()); err != nil {
-		return err
-	}
-	// TODO:  Run through the stage importer?
-	configPath := project_file_system.StagePath(m.stageId).ToConfigPath()
-	cfg := content_database.ContentConfig{}
-	cfg.Name = m.stageName
-	cfg.Type = content_database.Stage{}.TypeName()
-	f2, err := fs.Create(configPath.String())
-	if err != nil {
-		return err
-	}
-	defer f2.Close()
-	if err := json.NewEncoder(f2).Encode(cfg); err != nil {
-		// TODO:  Roll back
-		return err
-	}
-	if err := cache.Index(configPath.String(), fs); err != nil {
-		// TODO:  Roll back
+	if _, err = content_database.SaveDocument(m.stageName, m.stageId, data, content_database.Stage{}, fs, cache); err != nil {
 		return err
 	}
 	slog.Info("Stage saved successfully")
+	m.MarkContentSaved()
 	return nil
 }
 
-func (m *StageManager) LoadStage(id string, host *engine.Host, cache *content_database.Cache, proj *project.Project) error {
+func (m *StageManager) LoadStage(id string, host *engine.Host, cache *content_database.Cache, proj *project.Project) (err error) {
+	crashreport.Breadcrumb("Opening stage")
 	defer tracing.NewRegion("StageManager.LoadStage").End()
+	if m.stageImportLocked() {
+		return ErrStageLoading
+	}
+	previous := m.stageLoadErr
+	replacing := false
+	m.stageLoadErr = ErrStageLoading
+	defer func() {
+		m.stageLoadErr = err
+		if m.bindingLoad != nil {
+			m.bindingLoad.imported = err == nil
+		} else if !replacing {
+			// A failed file read left the current stage untouched.
+			m.stageLoadErr = previous
+		}
+	}()
 	fs := proj.FileSystem()
-	m.Clear()
 	cc, err := cache.Read(id)
 	if err != nil {
 		return err
 	}
-	f, err := fs.Open(content_database.ToContentPath(cc.Path))
+	raw, err := fs.ReadFile(cc.ContentPath())
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	var ss stages.StageJson
-	if err := json.NewDecoder(f).Decode(&ss); err != nil {
+	s, err := authoring.DecodeStage(raw)
+	if err != nil {
 		return err
 	}
-	s := stages.Stage{}
-	s.FromMinimized(ss)
+	replacing = true
+	m.Clear()
+	m.bulkLoading = true
+	var models StageImport
 	for i := range s.Entities {
-		if _, err := m.importEntityByDescription(host, proj, nil, &s.Entities[i]); err != nil {
+		if _, err := m.importEntity(host, proj, nil, &s.Entities[i], &models); err != nil {
+			m.finishWorldLoad()
 			return err
 		}
 	}
+	m.finishWorldLoad()
 	m.stageId = id
 	m.stageName = cc.Config.Name
+	if m.bindingLoad == nil {
+		m.MarkContentSaved()
+	}
 	return nil
 }
 
 func (m *StageManager) CreateTemplateFromSelected(edEvts *editor_events.EditorEvents, proj *project.Project) error {
 	defer tracing.NewRegion("StageManager.CreateTemplateFromSelected").End()
+	if err := m.CheckStageReady(); err != nil {
+		return err
+	}
 	sel := m.Selection()
 	switch len(sel) {
 	case 0:
@@ -526,19 +753,12 @@ func (m *StageManager) CreateTemplateFromSelected(edEvts *editor_events.EditorEv
 				m.editorUI.FocusInterface()
 				// Update the existing template
 				id := target.StageData.Description.TemplateId
-				cc, err := cache.Read(id)
-				if err != nil {
-					slog.Error("failed to read the cache for the existing template id", "id", id, "error", err)
-					return
+				data, err := json.Marshal(m.entityToTemplate(target))
+				if err == nil {
+					err = cache.WriteDocument(fs, id, data)
 				}
-				f, err := fs.Create(content_database.ToContentPath(cc.Path))
 				if err != nil {
-					slog.Error("failed to open the content file for writing", "id", id, "error", err)
-					return
-				}
-				defer f.Close()
-				if err = json.NewEncoder(f).Encode(m.entityToTemplate(target)); err != nil {
-					slog.Error("failed to encode the template to it's file", "id", id, "error", err)
+					slog.Error("saving template", "error", err)
 					return
 				}
 				m.updateExistingTemplateInstances(target, m.host, proj, id)
@@ -547,49 +767,28 @@ func (m *StageManager) CreateTemplateFromSelected(edEvts *editor_events.EditorEv
 		})
 	} else {
 		tpl := m.entityToTemplate(target)
-		f, err := os.CreateTemp("", "*.template")
+		data, err := json.Marshal(tpl)
 		if err != nil {
-			slog.Error("failed to create the entity template file", "error", err)
 			return err
 		}
-		defer os.Remove(f.Name())
-		defer f.Close()
-		if err = json.NewEncoder(f).Encode(tpl); err != nil {
-			slog.Error("failed to encode the entity template file", "error", err)
-			return err
-		}
-		res, err := content_database.Import(f.Name(), fs, cache, "")
-		if err != nil || len(res) != 1 {
-			slog.Error("failed to import the template as content", "error", err)
-			return err
-		}
-		id := res[0].Id
-		target.StageData.Description.TemplateId = id
-		defer edEvts.OnContentAdded.Execute([]string{id})
-		name := target.Name()
-		if strings.TrimSpace(name) == "" {
-			return nil
-		}
-		c, err := cache.Read(id)
+		cc, err := content_database.SaveDocument(target.Name(), "", data, content_database.Template{}, fs, cache)
 		if err != nil {
-			slog.Warn("failed to read the cache for the template that was just created", "error", err)
-			return nil
+			return err
 		}
-		c.Config.Name = name
-		if err := content_database.WriteConfig(c.Path, c.Config, fs); err != nil {
-			slog.Warn("failed to update the name for the template", "error", err)
-			return nil
-		}
-		cache.IndexCachedContent(c)
+		target.StageData.Description.TemplateId = cc.Id()
+		edEvts.OnContentAdded.Execute([]string{cc.Id()})
 	}
 	return nil
 }
 
 func (m *StageManager) SpawnTemplate(host *engine.Host, proj *project.Project, cc *content_database.CachedContent, point matrix.Vec3) (*StageEntity, error) {
 	defer tracing.NewRegion("StageManager.SpawnTemplate").End()
+	if err := m.CheckStageReady(); err != nil {
+		return nil, err
+	}
 	m.history.BeginTransaction()
 	defer m.history.CommitTransaction()
-	f, err := proj.FileSystem().Open(content_database.ToContentPath(cc.Path))
+	f, err := proj.FileSystem().Open(cc.ContentPath())
 	if err != nil {
 		slog.Error("failed to load the template file", "path", cc.Path, "error", err)
 		return nil, err
@@ -602,14 +801,7 @@ func (m *StageManager) SpawnTemplate(host *engine.Host, proj *project.Project, c
 	}
 	desc.Position = point
 	desc.TemplateId = cc.Id()
-	var generateId func(d *stages.EntityDescription)
-	generateId = func(d *stages.EntityDescription) {
-		d.Id = uuid.NewString()
-		for i := range d.Children {
-			generateId(&d.Children[i])
-		}
-	}
-	generateId(&desc)
+	regenerateEntityIdsAndRewriteReferences(&desc, proj)
 	e, err := m.importEntityByDescription(host, proj, nil, &desc)
 	if err != nil {
 		slog.Error("failed to spawn the entity from entity template", "path", cc.Path, "error", err)
@@ -621,9 +813,29 @@ func (m *StageManager) SpawnTemplate(host *engine.Host, proj *project.Project, c
 }
 
 func (m *StageManager) importEntityByDescription(host *engine.Host, proj *project.Project, parent *StageEntity, desc *stages.EntityDescription) (*StageEntity, error) {
+	return m.importEntity(host, proj, parent, desc, new(StageImport))
+}
+
+func (m *StageManager) importEntity(host *engine.Host, proj *project.Project, parent *StageEntity, desc *stages.EntityDescription, models *StageImport) (*StageEntity, error) {
 	defer tracing.NewRegion("StageManager.importEntityByDescription").End()
-	e := m.AddEntityWithId(desc.Id, desc.Name, matrix.Vec3Zero())
+	e, prepared := models.entities[desc.Id]
+	if prepared {
+		// Asset hot reload can also run between preparation and publication.
+		if desc.Mesh != "" {
+			if _, err := models.load(desc.Mesh, host); err != nil {
+				return nil, err
+			}
+		}
+		delete(models.entities, desc.Id)
+		m.publishEntity(e)
+	} else {
+		e = m.AddEntityWithId(desc.Id, desc.Name, matrix.Vec3Zero())
+	}
 	e.StageData.Description = *desc
+	e.SetLocked(desc.Locked)
+	if desc.Locked {
+		m.OnEntityLockChanged.Execute(e)
+	}
 	if parent != nil {
 		m.SetEntityParent(e, parent)
 	}
@@ -631,68 +843,48 @@ func (m *StageManager) importEntityByDescription(host *engine.Host, proj *projec
 	e.Transform.SetRotation(desc.Rotation)
 	e.Transform.SetScale(desc.Scale)
 	// TODO:  Setup all the other data for the entity
-	if desc.Mesh != "" {
-		m.spawnLoadedEntity(e, host, proj.FileSystem())
-	}
-	for i := range desc.DataBinding {
-		db := &desc.DataBinding[i]
-		g, ok := proj.EntityDataBinding(db.RegistraionKey)
-		if !ok {
-			slog.Error("failed to locate the data binding for entity",
-				"key", db.RegistraionKey)
-			continue
+	if !prepared {
+		if desc.Mesh != "" {
+			if err := m.spawnLoadedEntity(e, host, models); err != nil {
+				if m.bindingLoad != nil {
+					return nil, err
+				}
+				desc.Mesh = ""
+			}
 		}
-		b := &entity_data_binding.EntityDataEntry{}
-		b.ReadEntityDataBindingType(g)
-		for k, v := range db.Fields {
-			b.SetFieldByName(k, v)
+		if m.bindingLoad != nil {
+			e.pendingBindings = desc.DataBinding
+		} else {
+			e.loadDataBindings(proj, desc.DataBinding)
 		}
-		e.AddDataBinding(b)
-	}
-	if e.StageData.ShaderData != nil {
-		db := entity_data_binding.ToDataBinding("Shader data", e.StageData.ShaderData)
-		for i := range desc.ShaderData {
-			db.SetFieldByName(desc.ShaderData[i].Name, desc.ShaderData[i].Value)
+		if e.StageData.ShaderData != nil {
+			if err := stages.ApplyShaderData(e.StageData.ShaderData, desc.ShaderData); err != nil {
+				return e, err
+			}
 		}
 	}
+	m.AddBVH(e)
 	for i := range desc.Children {
-		if _, err := m.importEntityByDescription(host, proj, e, &desc.Children[i]); err != nil {
+		if _, err := m.importEntity(host, proj, e, &desc.Children[i], models); err != nil {
 			return e, err
 		}
 	}
 	return e, nil
 }
 
-func (m *StageManager) spawnLoadedEntity(e *StageEntity, host *engine.Host, fs *project_file_system.FileSystem) error {
+func (m *StageManager) spawnLoadedEntity(e *StageEntity, host *engine.Host, models *StageImport) error {
 	defer tracing.NewRegion("StageManager.spawnLoadedEntity").End()
-	const rootFolder = project_file_system.ContentFolder
-	const meshFolder = project_file_system.ContentMeshFolder
-	const texFolder = project_file_system.ContentTextureFolder
 	desc := &e.StageData.Description
 	meshId := desc.Mesh
 	materialId := desc.Material
 	textureIds := desc.Textures
-	var km kaiju_mesh.KaijuMesh
-	// TODO:  This is a hack, the quad/plane may need to be added to the stock
-	// folder. They are special here because the're used for textures in 3D/2D.
-	switch meshId {
-	case "quad":
-		km.Verts, km.Indexes = rendering.MeshQuadData()
-	case "plane":
-		km.Verts, km.Indexes = rendering.MeshPlaneData()
-	default:
-		kmData, err := fs.ReadFile(filepath.Join(rootFolder, meshFolder, meshId))
-		if err != nil {
-			slog.Error("failed to load the mesh data", "id", meshId, "error", err)
-			return err
-		}
-		km, err = kaiju_mesh.Deserialize(kmData)
-		if err != nil {
-			slog.Error("failed to deserialize the mesh data", "id", meshId, "error", err)
-			return err
-		}
+	data, err := models.load(meshId, host)
+	if err != nil {
+		slog.Error("failed to load the mesh data", "id", meshId, "error", err)
+		return err
 	}
-	mesh := host.MeshCache().Mesh(meshId, km.Verts, km.Indexes)
+	mesh := data.mesh
+	e.StageData.SnapVertices = data.snap
 	if materialId == "" {
 		slog.Warn("no material provided for SpawnMesh, will use fallback material")
 		materialId = assets.MaterialDefinitionBasic
@@ -704,55 +896,56 @@ func (m *StageManager) spawnLoadedEntity(e *StageEntity, host *engine.Host, fs *
 	}
 	texs := make([]*rendering.Texture, 0, len(textureIds))
 	for i := range textureIds {
-		path := filepath.Join(rootFolder, texFolder, textureIds[i])
-		if _, err := fs.Stat(path); err != nil {
-			path = filepath.Join(project_file_system.StockFolder, textureIds[i])
-		}
-		texData, err := fs.ReadFile(path)
-		if err != nil {
-			slog.Error("failed to read the texture file", "id", textureIds[i], "error", err)
+		if def, err := mat.VirtualOverride(host.TextureCache(), i, textureIds[i]); err != nil {
 			return err
+		} else if def != nil {
+			texs = append(texs, def)
+			continue
 		}
-		// TODO:  Should be reading the filter from the configuration file
-		tex, err := rendering.NewTextureFromMemory(textureIds[i],
-			texData, 0, 0, rendering.TextureFilterLinear)
+		tex, err := m.host.TextureCache().Texture(textureIds[i], textures.TextureFilterLinear)
 		if err != nil {
 			slog.Error("failed to create the texture from it's data", "id", textureIds[i], "error", err)
 			return err
 		}
 		texs = append(texs, tex)
 	}
-	// TODO:  This should be based on the rendering.MaterialData texture count
-	if len(textureIds) == 0 {
-		slog.Warn("missing textures for mesh, using a fallback one")
+	texs = stages.ResolveTextures(mat, texs)
+	if len(texs) == 0 {
 		tex, err := host.TextureCache().Texture(assets.TextureSquare,
-			rendering.TextureFilterLinear)
+			textures.TextureFilterLinear)
 		if err != nil {
 			slog.Error("failed to create the default texture", "error", err)
 		}
 		texs = append(texs, tex)
 	}
 	mat = mat.CreateInstance(texs)
-	e.StageData.ShaderData = shader_data_registry.Create(mat.Shader.ShaderDataName())
-	// Temp set position to 0,0,0 for the BVH generation
-	ePos := e.Transform.Position()
-	e.Transform.SetPosition(matrix.Vec3Zero())
-	e.StageData.Bvh = km.GenerateBVH(host.Threads(), &e.Transform, e)
-	e.Transform.SetPosition(ePos)
-	m.AddBVH(e.StageData.Bvh, &e.Transform)
-	host.RunOnMainThread(func() {
-		for i := range texs {
-			texs[i].DelayedCreate(host.Window.GpuInstance.PrimaryDevice())
+	e.StageData.ShaderData = shader_data_registry.CreateForShader(mat.Shader)
+	if e.StageData.ShaderData == nil {
+		return errors.New("invalid material shader properties")
+	}
+	e.StageData.Mesh = mesh
+	if len(data.snap) > 0 {
+		e.StageData.Bvh = geometry.NewBVH([]geometry.HitObject{mesh.Bounds()}, &e.Transform, e)
+	}
+	shader := e.StageData.ShaderData
+	models.queueDraw(host, func() {
+		if e.StageData.ShaderData != shader || shader.IsDestroyed() {
+			return
 		}
+		host.RunOnRenderThread(func(device *rendering.GPUDevice) {
+			for i := range texs {
+				texs[i].DelayedCreate(device)
+			}
+		})
 		draw := rendering.Drawing{
-			Material:   mat,
+			Material:   e.StageMaterial(mat),
 			Mesh:       mesh,
 			ShaderData: e.StageData.ShaderData,
 			Transform:  &e.Transform,
 			ViewCuller: &host.Cameras.Primary,
 		}
 		host.Drawings.AddDrawing(draw)
-		e.OnDestroy.Add(func() { e.StageData.ShaderData.Destroy() })
+		m.addPickingDrawing(e)
 	})
 	return nil
 }
@@ -767,43 +960,54 @@ func (m *StageManager) updateExistingTemplateInstances(skip *StageEntity, host *
 		slog.Error("failed to read the template file", "error", err)
 		return err
 	}
+	template := authoring.Document{Stage: stages.Stage{Entities: []stages.EntityDescription{tpl}}}
 	m.ClearSelection()
-	var generateId func(d *stages.EntityDescription)
-	generateId = func(d *stages.EntityDescription) {
-		d.Id = uuid.NewString()
-		for i := range d.Children {
-			generateId(&d.Children[i])
-		}
-	}
-	for i := range m.entities {
-		if m.entities[i].StageData.Description.TemplateId != templateId {
+	for _, instance := range m.List() {
+		if instance == skip || instance.IsDestroyed() || instance.StageData.Description.TemplateId != templateId {
 			continue
 		}
-		if m.entities[i] == skip {
-			continue
+		// Rewriting IDs mutates child descriptions and binding maps. Each
+		// instance needs a fresh copy, retaining its root ID for external links.
+		cpy := template.Clone().Stage.Entities[0]
+		ids := stages.RegenerateEntityIds(&cpy)
+		cpy.Id = instance.StageData.Description.Id
+		if tpl.Id != "" {
+			ids[engine.EntityId(tpl.Id)] = engine.EntityId(cpy.Id)
 		}
-		cpy := tpl
-		generateId(&cpy)
-		t := m.entities[i].Transform
-		m.OnEntityDestroy.Execute(m.entities[i])
-		m.host.DestroyEntity(&m.entities[i].Entity)
-		e, err := m.importEntityByDescription(host, proj, nil, &cpy)
+		stages.RewriteEntityIdReferences(&cpy, ids)
+		rewriteProjectEntityIdReferences(&cpy, proj, ids)
+		parent := EntityToStageEntity(instance.Parent)
+		cpy.Position, cpy.Rotation, cpy.Scale = instance.Transform.Position(), instance.Transform.Rotation(), instance.Transform.Scale()
+		m.OnEntityDestroy.Execute(instance)
+		m.host.DestroyEntity(&instance.Entity)
+		_, err := m.importEntityByDescription(host, proj, parent, &cpy)
 		if err != nil {
 			return err
 		}
-		e.Transform.Copy(t)
 	}
-	m.worldBVH.Refit()
+	// Host cleanup is deferred. Keep the replaced IDs out of snapshots now.
+	m.entities = slices.DeleteFunc(m.entities, func(e *StageEntity) bool { return e.IsDestroyed() })
+	m.RefitWorldBVH()
 	m.history.Clear()
 	return nil
 }
 
 func (m *StageManager) RefitBVH(entity *StageEntity) {
-	// TODO:  It's getting a little late, but I may need to track all of the
-	// nodes that were related to each other when they were created and only
-	// update the matching ones here. For now I'm just going to update the whole
-	// tree before it gets too late.
-	m.RefitWorldBVH()
+	defer tracing.NewRegion("StageManager.RefitBVH").End()
+	if entity == nil {
+		return
+	}
+	for _, e := range explodeEntityHierarchy(entity) {
+		if e.isDeleted || e.StageData.Bvh == nil {
+			continue
+		}
+		if e.StageData.WorldBvh == nil {
+			m.AddBVH(e)
+			continue
+		}
+		e.StageData.Bvh.Refit()
+		e.StageData.WorldBvh.RefitUpwards()
+	}
 }
 
 func explodeEntityHierarchy(e *StageEntity) []*StageEntity {

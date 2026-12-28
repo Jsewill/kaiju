@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* font_faces.go                                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -51,6 +21,7 @@ const (
 	FontRegular         = FontFace("OpenSans-Regular")
 	FontSemiBold        = FontFace("OpenSans-SemiBold")
 	FontSemiBoldItalic  = FontFace("OpenSans-SemiBoldItalic")
+	FontMono            = FontFace("JetBrainsMono-Regular")
 )
 
 func (f FontFace) IsBold() bool {
@@ -67,68 +38,115 @@ func (f FontFace) IsItalic() bool {
 
 func (f FontFace) AsBold() FontFace {
 	if f.IsItalic() {
-		return FontFace(string(f.Base()) + "-BoldItalic")
+		return f.withStyle("-BoldItalic")
 	}
-	return FontFace(string(f.Base()) + "-Bold")
+	return f.withStyle("-Bold")
 }
 
 func (f FontFace) AsExtraBold() FontFace {
 	if f.IsItalic() {
-		return FontFace(string(f.Base()) + "-ExtraBoldItalic")
+		return f.withStyle("-ExtraBoldItalic")
 	}
-	return FontFace(string(f.Base()) + "-ExtraBold")
+	return f.withStyle("-ExtraBold")
 }
 
 func (f FontFace) AsLight() FontFace {
 	if f.IsItalic() {
-		return FontFace(string(f.Base()) + "-LightItalic")
+		return f.withStyle("-LightItalic")
 	}
-	return FontFace(string(f.Base()) + "-Light")
+	return f.withStyle("-Light")
 }
 
 func (f FontFace) AsMedium() FontFace {
 	if f.IsItalic() {
-		return FontFace(string(f.Base()) + "-MediumItalic")
+		return f.withStyle("-MediumItalic")
 	}
-	return FontFace(string(f.Base()) + "-Medium")
+	return f.withStyle("-Medium")
 }
 
 func (f FontFace) AsSemiBold() FontFace {
 	if f.IsItalic() {
-		return FontFace(string(f.Base()) + "-SemiBoldItalic")
+		return f.withStyle("-SemiBoldItalic")
 	}
-	return FontFace(string(f.Base()) + "-SemiBold")
+	return f.withStyle("-SemiBold")
 }
 
 func (f FontFace) AsItalic() FontFace {
-	if f.IsBold() {
-		return FontFace(string(f.Base()) + "-BoldItalic")
-	} else if f.IsExtraBold() {
-		return FontFace(string(f.Base()) + "-ExtraBoldItalic")
-	}
-	return FontFace(string(f.Base()) + "-Italic")
+	return f.withItalic(true)
 }
 
 func (f FontFace) RemoveBold() FontFace {
 	if f.IsItalic() {
-		return FontFace(string(f.Base()) + "-Italic")
+		return f.withStyle("-Italic")
 	}
 	return f.AsRegular()
 }
 
 func (f FontFace) RemoveItalic() FontFace {
-	if f.IsBold() {
-		return FontFace(string(f.Base()) + "-Bold")
-	} else if f.IsExtraBold() {
-		return FontFace(string(f.Base()) + "-ExtraBold")
+	return f.withItalic(false)
+}
+
+// Keep the weight when style is applied after weight. IsBold also matches
+// SemiBold and ExtraBold, which each have their own hinted italic face.
+func (f FontFace) withItalic(italic bool) FontFace {
+	_, style, _ := strings.Cut(string(f), "-")
+	for _, pair := range [...]struct{ upright, italic string }{
+		{"-Light", "-LightItalic"}, {"-Medium", "-MediumItalic"},
+		{"-SemiBold", "-SemiBoldItalic"}, {"-Bold", "-BoldItalic"},
+		{"-ExtraBold", "-ExtraBoldItalic"},
+	} {
+		if style != pair.upright[1:] && style != pair.italic[1:] {
+			continue
+		}
+		if italic {
+			return f.withStyle(pair.italic)
+		}
+		return f.withStyle(pair.upright)
+	}
+	if italic {
+		return f.withStyle("-Italic")
 	}
 	return f.AsRegular()
 }
 
 func (f FontFace) AsRegular() FontFace {
-	return FontFace(string(f.Base()) + "-Regular")
+	return f.withStyle("-Regular")
 }
 
-func (f FontFace) Base() FontFace { return FontFace(strings.Split(string(f), "-")[0]) }
+func (f FontFace) Base() FontFace {
+	base, _, _ := strings.Cut(string(f), "-")
+	return FontFace(base)
+}
 
 func (f FontFace) string() string { return string(f) }
+
+// builtInFaces are the faces withStyle can return without building a name.
+var builtInFaces = [...]FontFace{
+	FontBold, FontBoldItalic, FontExtraBold, FontExtraBoldItalic, FontItalic,
+	FontLight, FontLightItalic, FontRegular, FontSemiBold, FontSemiBoldItalic,
+	FontMono,
+}
+
+// withStyle returns the face of f's family named with style, such as
+// "-Bold". CSS sets the weight and style of text on every restyle, mostly to
+// what they already are, so f itself or a built-in face is returned when it
+// is the one named, and only other faces build a new name.
+func (f FontFace) withStyle(style string) FontFace {
+	base := string(f.Base())
+	if isStyledFace(f, base, style) {
+		return f
+	}
+	for _, face := range builtInFaces {
+		if isStyledFace(face, base, style) {
+			return face
+		}
+	}
+	return FontFace(base + style)
+}
+
+// isStyledFace reports whether face is named base followed by style.
+func isStyledFace(face FontFace, base, style string) bool {
+	name := string(face)
+	return len(name) == len(base)+len(style) &&
+		strings.HasPrefix(name, base) && strings.HasSuffix(name, style)
+}

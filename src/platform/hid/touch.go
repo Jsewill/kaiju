@@ -1,43 +1,12 @@
 /******************************************************************************/
 /* touch.go                                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package hid
 
 import (
-	"kaijuengine.com/klib"
 	"slices"
 )
 
@@ -103,13 +72,13 @@ func (t *Touch) newPointer(id int64) (*TouchPointer, bool) {
 }
 
 func (t *Touch) point(id int64) *TouchPointer {
-	var p *TouchPointer
-	for i := 0; i < MaxTouchPointersAvailable && p == nil; i++ {
-		if t.Pool[i].Id == id {
-			p = &t.Pool[i]
+	// A second tap may reuse the ID before the first release is cleared.
+	for _, p := range t.Pointers {
+		if p.Id == id && p.State != TouchActionUp && p.State != TouchActionCancel {
+			return p
 		}
 	}
-	return p
+	return nil
 }
 
 func (p *TouchPointer) setPosition(x, y, windowHeight float32) {
@@ -123,19 +92,23 @@ func (t *Touch) SetDown(id int64, x, y, windowHeight float32) {
 	if p, found := t.newPointer(id); found {
 		p.State = TouchActionDown
 		t.Pointers = append(t.Pointers, p)
-		t.SetMoved(id, x, y, windowHeight)
+		p.setPosition(x, y, windowHeight)
 	}
 }
 
 func (t *Touch) SetUp(id int64, x, y, windowHeight float32) {
 	if p := t.point(id); p != nil {
 		p.State = TouchActionUp
+		p.Pressure = 0
 		p.setPosition(x, y, windowHeight)
 	}
 }
 
 func (t *Touch) SetMoved(id int64, x, y, windowHeight float32) {
 	if p := t.point(id); p != nil {
+		if p.State != TouchActionDown && (p.SX != x || p.SY != y) {
+			p.State = TouchActionMove
+		}
 		p.setPosition(x, y, windowHeight)
 	} else {
 		t.SetDown(id, x, y, windowHeight)
@@ -149,8 +122,17 @@ func (t *Touch) SetPressure(id int64, pressure float32) {
 }
 
 func (t *Touch) Cancel() {
-	for i := 0; i < MaxTouchPointersAvailable; i++ {
-		t.Pool[i].State = TouchActionCancel
+	for _, p := range t.Pointers {
+		p.State = TouchActionCancel
+		p.Pressure = 0
+	}
+}
+
+// CancelPointer retires one rejected contact without lifting the other fingers.
+func (t *Touch) CancelPointer(id int64) {
+	if p := t.point(id); p != nil {
+		p.State = TouchActionCancel
+		p.Pressure = 0
 	}
 }
 
@@ -190,21 +172,20 @@ func (t *Touch) EndUpdate() {
 			fallthrough
 		case TouchActionMove:
 			t.Pool[i].State = TouchActionHeld
-		case TouchActionUp:
+		case TouchActionUp, TouchActionCancel:
 			t.Pool[i].State = TouchActionNone
 			t.Pool[i].Id = -1
-			t.Pointers = slices.Delete(t.Pointers, i, i+1)
-		case TouchActionCancel:
-			t.Pool[i].State = TouchActionNone
-			t.Pool[i].Id = -1
-			t.Pointers = klib.WipeSlice(t.Pointers)
+			// Pool slots and active-list indices diverge after a release.
+			if j := slices.Index(t.Pointers, &t.Pool[i]); j >= 0 {
+				t.Pointers = slices.Delete(t.Pointers, j, j+1)
+			}
 		}
 	}
 }
 
 func (t *Touch) Reset() {
 	for i := 0; i < MaxTouchPointersAvailable; i++ {
-		if t.Pool[i].State == TouchActionDown || t.Pool[i].State == TouchActionHeld {
+		if t.Pool[i].State == TouchActionDown || t.Pool[i].State == TouchActionHeld || t.Pool[i].State == TouchActionMove {
 			t.Pool[i].State = TouchActionUp
 		}
 	}

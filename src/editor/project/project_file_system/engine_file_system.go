@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* engine_file_system.go                                                      */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package project_file_system
@@ -43,6 +13,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"kaijuengine.com/internal/sdkfiles"
 )
 
 type EngineFileSystemInterface interface {
@@ -56,7 +28,6 @@ type EngineFileSystem struct{ EngineFileSystemInterface }
 var EngineFS EngineFileSystem
 
 func (efs EngineFileSystem) CopyFolder(pfs *FileSystem, from, to string, skipExt []string) error {
-	var err error
 	var copyFolder func(path string) error
 	copyFolder = func(path string) error {
 		if strings.EqualFold(path, "editor") {
@@ -69,8 +40,8 @@ func (efs EngineFileSystem) CopyFolder(pfs *FileSystem, from, to string, skipExt
 				return err
 			}
 		}
-		var dir []fs.DirEntry
-		if dir, err = efs.ReadDir(path); err != nil {
+		dir, err := efs.ReadDir(path)
+		if err != nil {
 			return err
 		}
 		for i := range dir {
@@ -83,13 +54,13 @@ func (efs EngineFileSystem) CopyFolder(pfs *FileSystem, from, to string, skipExt
 			}
 			entryPath := filepath.ToSlash(filepath.Join(path, name))
 			if dir[i].IsDir() {
-				if copyFolder(entryPath); err != nil {
+				if err := copyFolder(entryPath); err != nil {
 					return err
 				} else {
 					continue
 				}
 			}
-			if slices.Contains(skipFiles, entryPath) {
+			if sdkfiles.SkipProjectFile(entryPath) {
 				continue
 			}
 			f, err := efs.Open(entryPath)
@@ -108,6 +79,5 @@ func (efs EngineFileSystem) CopyFolder(pfs *FileSystem, from, to string, skipExt
 		}
 		return nil
 	}
-	copyFolder(from)
-	return err
+	return copyFolder(from)
 }

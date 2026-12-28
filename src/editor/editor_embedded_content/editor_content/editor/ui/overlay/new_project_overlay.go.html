@@ -1,92 +1,160 @@
 <!DOCTYPE html>
-<html>
+<html data-kaiju-trim-indent>
 	<head>
+		<link rel="stylesheet" href="kaiju:theme" />
+		<link rel="stylesheet" href="editor/ui/base.css" />
+		<link rel="stylesheet" href="editor/ui/overlay/modal.css" />
 		<style>
-			.panel {
-				position: absolute;
-				color: white;
-				background-image: url("editor/textures/overlay_panel_background.png");
-				text-align: center;
-				border-image-slice: 25px;
-				background-color: #282828;
-				width: 50%;
-				left: 50%;
-				top: 50%;
-				transform: translate(-50% -50%);
-				padding: 22px;
-				z-index: 20;
+			body { z-index: 20; background-color: var(--base); }
+			#panel { width: 540px; overflow-y: auto; }
+			#panel.creating { width: 456px; }
+			.hidden, .selecting .createOnly, .creating .selectOnly { display: none; }
+			.hero, .form, .recent, .list, .sectionHeader { position: relative; width: 100%; }
+			.hero { height: 144px; background-color: #271216; }
+			/* Release artwork occupies its own slot. Replace project_terrain.png
+			   with a 384 x 200 image without covering the project actions. */
+			.terrain {
+				position: absolute; right: 0; bottom: 0; width: 216px; height: 112px;
+				max-width: 40%; pointer-events: none; background-color: #DB7898;
 			}
-			.inputPanel {
-				width: 100%;
-				height: 2em;
-				margin-bottom: 5px;
+			.updates { margin-left: auto; padding: 0 8px; height: 22px; }
+			.logo { width: 16px; height: 16px; }
+			.title, .location, .projectName, .projectPath, .templatePath {
+				overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 			}
-			.fullWidth { width: 100%; }
-			input, .browseButton { height: 100%; }
-			.folderInput { width: 73%; }
-			.browseButton {
-				position: absolute;
-				right: 0;
-				width: 20%;
+			.location, .projectName, .projectPath, .templatePath, .actionCheckLabel {
+				height: 18px; line-height: 18px;
 			}
-			span { height: 2em; vertical-align: middle; }
-			.openProject button { margin-left: 10px; }
-			.createBtn {
-				left: 50%;
-				margin-top: 0.5em;
-				transform: translateX(-50%);
+			.title, .location { position: absolute; left: 12px; width: calc(60% - 24px); }
+			.title { top: 46px; font-size: 17px; font-weight: 600; }
+			.location { top: 72px; color: var(--subtle); }
+			.projectLocation, .projectPath, .error { user-select: text; }
+			.empty .title { top: 64px; }
+			.empty .location { top: 90px; }
+			.resume { position: absolute; top: 104px; left: 12px; width: 96px; }
+			.removeLast { position: absolute; top: 104px; left: 114px; }
+			.recentRow { width: 100%; display: flex; align-items: center; }
+			.recentRow .recent { flex: 1; min-width: 0; }
+			.removeRecent { width: 24px; flex-shrink: 0; color: var(--subtle); }
+			.removeRecent:hover { color: var(--hot); }
+			.list { padding: 0 4px 5px; border-top: 1px solid var(--line); }
+			.sectionHeader { height: 28px; padding: 6px 8px; color: var(--subtle); font-weight: 600; }
+			.recent {
+				display: flex; align-items: center; height: var(--field); gap: 6px;
+				padding: 0 8px; cursor: pointer;
 			}
-			.error {
-				color: #C7655D;
-			}
-			.recentProjects {
-				background-color: #383838;
-				margin-bottom: 0.3em;
-				padding: 0.3em;
-			}
-			.recentProjectEntry {
-				background-color: #282828;
-				color: #AAA;
-				margin-bottom: 0.2em;
-			}
-			.recentProjectEntry:hover {
-				background-color: #585858;
-				color: white;
+			.recent:hover, .recent:focus-visible { background-color: var(--hover); }
+			.recent .icon, .projectPath, .actionCheckLabel, .templatePath { color: var(--subtle); }
+			.recent:hover .icon { color: var(--hot); }
+			.projectName { width: 32%; font-weight: 600; }
+			.projectPath { flex: 1; min-width: 0; text-align: right; }
+			.openFolder { width: 122px; }
+			.newProject { width: 112px; }
+			.tips { display: flex; align-items: center; gap: 5px; margin-left: auto; }
+			.inputCheck, .actionCheckLabel { cursor: pointer; }
+			.propertyRow input[type="text"].invalid { border-bottom: 1px solid var(--hot); }
+			.pick { width: 92px; }
+			.template { flex: 1; cursor: pointer; }
+			.template:hover { border-color: var(--hot); }
+			.templatePath { width: 100%; }
+			.creating .tips { margin-left: 0; margin-right: auto; }
+			.error { margin: 0 12px; padding: 6px 0; max-height: 78px; overflow-y: auto; overflow-wrap: anywhere; color: var(--hot); }
+			.loadingOverlay { position: absolute; inset: 0; width: 100%; height: 100%; background-color: var(--panel); z-index: 99; }
+			.loadingText { position: absolute; top: 50%; left: 50%; transform: translate(-50% -50%); font-weight: 600; }
+			@media (max-width: 480px) {
+				.selecting .modalFooter { height: auto; padding: 8px; flex-wrap: wrap; justify-content: flex-start; }
+				.selecting .tips { width: 100%; }
+				.recent { height: 38px; flex-wrap: wrap; gap: 0; }
+				.projectName, .projectPath { flex: none; width: calc(100% - 24px); margin-left: 6px; text-align: left; }
+				.projectPath { margin-left: 22px; }
 			}
 		</style>
 	</head>
 	<body>
-		<div class="panel">
-			<h1>Kaiju Engine</h1>
+		<div id="panel" class="modalPanel selecting" onclick="backgroundClick">
+			<div class="hero selectOnly{{if not .RecentProjects}} empty{{end}}">
+				<div class="edPanelTitle">
+					<img class="logo" src="editor/textures/icons/menu_bar_logo.png" />
+					<span>{{if .RecentProjects}}Last opened{{else}}Kaiju Engine{{end}}</span>
+					<button class="updates" onclick="editorUpdates">Editor updates</button>
+				</div>
+				<img class="terrain" src="editor/textures/project_terrain.png" />
+				{{if .RecentProjects}}
+				{{with index .RecentProjects 0}}
+				<div class="title">{{.Label}}</div>
+				<div class="location projectLocation">{{.Path}}</div>
+				<div tabindex="0" class="button action resume primary" data-path="{{.Path}}" onclick="openRecentProject">
+					<span class="caption">Continue</span>
+					<span class="icon">&#xE5C8;</span>
+				</div>
+				<button class="icon removeRecent removeLast" title="Remove from recent projects" data-path="{{.Path}}" onclick="removeRecent">&#xE5CD;</button>
+				{{end}}
+				{{else}}
+				<div class="title">Start a project</div>
+				<div class="location">Choose a project folder or start from scratch.</div>
+				{{end}}
+			</div>
 			{{if .RecentProjects}}
-			<div class="recentProjects">
-				<h3>Recent projects</h3>
-				{{range .RecentProjects}}
-				<div class="recentProjectEntry" data-path="{{.Path}}" onclick="openRecentProject">{{.Label}}</div>
+			{{if gt (len .RecentProjects) 1}}
+			<div class="list selectOnly">
+				<div class="sectionHeader">Other recent projects</div>
+				{{range slice .RecentProjects 1}}
+				<div class="recentRow">
+				<div tabindex="0" class="recent" data-path="{{.Path}}" onclick="openRecentProject">
+					<span class="icon">&#xE2C8;</span>
+					<div class="projectName">{{.Label}}</div>
+					<div class="projectPath">{{.Path}}</div>
+				</div>
+				<button class="icon removeRecent" title="Remove from recent projects" data-path="{{.Path}}" onclick="removeRecent">&#xE5CD;</button>
+				</div>
 				{{end}}
 			</div>
 			{{end}}
-			{{if .Error}}
-			<div class="error">{{.Error}}</div>
 			{{end}}
-			<div class="openProject">
-				<span>Start by opening an existing project: </span>
-				<button onclick="openProject">Open Project</button>
+			<div class="form createOnly">
+				<div class="edPanelTitle">
+					<button class="icon back" onclick="showProjects" title="Back to projects">&#xE5C4;</button>
+					<div class="modalTitle">New project</div>
+				</div>
+				<div class="modalFields">
+					<div class="propertyHeading fieldLabel">Project name</div>
+					<div class="propertyRow">
+						<input id="nameInput" class="fullWidth" type="text" placeholder="Enter a name" />
+					</div>
+					<div class="propertyHeading fieldLabel">Project folder</div>
+					<div class="propertyRow">
+						<input id="folder" class="folderInput" type="text" placeholder="Enter a folder path" />
+						<button class="pick" onclick="browse">Browse...</button>
+					</div>
+					<div class="propertyHeading fieldLabel">Template (optional)</div>
+					<div class="propertyRow">
+						<div class="edInput template" onclick="selectTemplate">
+							<span id="templatePath" class="templatePath">No template</span>
+						</div>
+						<button id="chooseTemplateBtn" class="pick" onclick="selectTemplate">Choose ZIP...</button>
+						<button id="clearTemplateBtn" class="pick hidden" onclick="clearTemplate">Clear</button>
+					</div>
+				</div>
 			</div>
-			<p>Or by creating a new one</p>
-			<div class="inputPanel">
-				<input id="nameInput" class="fullWidth" type="text" placeholder="Name..." />
+			<div id="errorBox" class="error{{if not .Error}} hidden{{end}}">{{if .Error}}{{.Error}}{{else}}Placeholder{{end}}</div>
+			<div class="modalFooter">
+				<div tabindex="0" class="button action openFolder selectOnly" onclick="openProject">
+					<span class="icon">&#xE2C8;</span>
+					<span class="caption">Open folder...</span>
+				</div>
+				<div tabindex="0" class="button action newProject selectOnly{{if not .RecentProjects}} primary{{end}}" onclick="showCreate">
+					<span class="icon">&#xE145;</span>
+					<span class="caption">New project</span>
+				</div>
+				<div class="tips">
+					<input id="showFirstTimePopups" class="inputCheck" type="checkbox" {{if .ShowFirstTimePopups}}checked="checked"{{end}} onchange="toggleFirstTimePopups" />
+					<label class="actionCheckLabel" for="showFirstTimePopups">Show first-time tips</label>
+				</div>
+				<button class="primary createBtn createOnly" onclick="createProject">Create project</button>
 			</div>
-			<div class="inputPanel">
-				<input id="folder" class="folderInput" type="text" placeholder="Folder..." />
-				<button onclick="browse">Browse...</button>
+			<div id="loadingOverlay" class="loadingOverlay hidden">
+				<div class="loadingText">Loading...</div>
 			</div>
-			<div class="openProject">
-				<button onclick="selectTemplate">Select Template</button>
-				<br />
-				<span id="templatePath">No template selected</span>
-			</div>
-			<button class="createBtn" onclick="createProject">Create</button>
 		</div>
 	</body>
 </html>

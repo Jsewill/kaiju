@@ -1,42 +1,14 @@
 /******************************************************************************/
 /* css_property_types.go                                                      */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
-import "kaijuengine.com/engine/ui/markup/css/rules"
+import (
+	"kaijuengine.com/engine/ui/markup/document"
+)
 
 type PropertyBase struct{}
 
@@ -44,8 +16,11 @@ func (PropertyBase) Sort() int {
 	return 0
 }
 
-func (PropertyBase) Preprocess(values []rules.PropertyValue, rules []rules.Rule) ([]rules.PropertyValue, []rules.Rule) {
-	return values, rules
+// StyleImpact defaults to layout so new or partially implemented properties
+// cannot accidentally skip necessary layout work. Paint-only properties opt in
+// explicitly in css_property_impacts.go.
+func (PropertyBase) StyleImpact() document.StyleImpact {
+	return document.StyleImpactLayout
 }
 
 // Specifies an accent color for user-interface controls
@@ -77,6 +52,11 @@ func (p All) Key() string { return "all" }
 type Animation struct{ PropertyBase }
 
 func (p Animation) Key() string { return "animation" }
+
+// How a keyframe combines with the underlying value
+type AnimationComposition struct{ PropertyBase }
+
+func (p AnimationComposition) Key() string { return "animation-composition" }
 
 // Specifies a delay for the start of an animation
 type AnimationDelay struct{ PropertyBase }
@@ -1726,6 +1706,11 @@ type Transition struct{ PropertyBase }
 
 func (p Transition) Key() string { return "transition" }
 
+// Whether to start transitions for discrete properties
+type TransitionBehavior struct{ PropertyBase }
+
+func (p TransitionBehavior) Key() string { return "transition-behavior" }
+
 // Specifies when the transition effect will start
 type TransitionDelay struct{ PropertyBase }
 
@@ -1811,7 +1796,6 @@ type ZIndex struct{ PropertyBase }
 
 func (p ZIndex) Key() string { return "z-index" }
 
-// Sets the shader to use for an element
 type KaijuMaterial struct{ PropertyBase }
 
-func (p KaijuMaterial) Key() string { return "kaiju-material" }
+func (KaijuMaterial) Key() string { return "kaiju-material" }

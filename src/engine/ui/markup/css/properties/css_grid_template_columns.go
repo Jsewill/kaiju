@@ -1,51 +1,65 @@
 /******************************************************************************/
 /* css_grid_template_columns.go                                               */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
-	"errors"
+	"fmt"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
 )
 
-func (p GridTemplateColumns) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
-	problems := []error{errors.New("GridTemplateColumns not implemented")}
+func (p GridTemplateColumns) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
+	if len(values) == 0 {
+		return nil
+	}
+	display := elm.CSSDisplayName()
+	if display != "grid" && display != "inline-grid" {
+		return nil
+	}
 
-	return problems[0]
+	if values[0].Str == "initial" || values[0].Str == "none" {
+		panel.SetGrid(1)
+		panel.SetGridTemplateColumns(nil)
+		return nil
+	}
+
+	tracks, err := values.GridTracks()
+	if err != nil {
+		return err
+	}
+	ctx := cssLengthContext(elm, host, float32(panel.Base().Layout().ContentSize().X()))
+	if len(tracks.AutoFillMin) != 0 {
+		minimum, err := tracks.AutoFillMin[0].ResolveLength(ctx)
+		if err != nil || minimum < 0 {
+			return fmt.Errorf("invalid auto-fill minimum %s", tracks.AutoFillMin.CSS())
+		}
+		panel.SetGridAutoFill(max(1, minimum))
+		return nil
+	}
+	if len(tracks.Tracks) == 0 {
+		panel.SetGrid(tracks.Count)
+		panel.SetGridTemplateColumns(nil)
+		return nil
+	}
+	cols := make([]float32, 0, len(tracks.Tracks))
+	for _, t := range tracks.Tracks {
+		if t.Unit == "fr" && t.Num > 0 {
+			cols = append(cols, -float32(t.Num))
+			continue
+		}
+		n, err := t.ResolveLength(ctx)
+		if err != nil {
+			return err
+		}
+		cols = append(cols, n)
+	}
+	panel.SetGridTemplateColumns(cols)
+	return nil
 }

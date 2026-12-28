@@ -1,42 +1,19 @@
 /******************************************************************************/
 /* status_bar.go                                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package status_bar
 
 import (
+	"log/slog"
+	"maps"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"weak"
+
 	"kaijuengine.com/editor/common_interfaces"
 	"kaijuengine.com/editor/editor_logging"
 	"kaijuengine.com/editor/editor_overlay/context_menu"
@@ -45,21 +22,29 @@ import (
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
+	"kaijuengine.com/platform/filesystem"
 	"kaijuengine.com/platform/profiler/tracing"
-	"weak"
 )
 
 const maxLogEntries = 100
 
 type StatusBar struct {
+	logGeneration    atomic.Uint64
 	doc              *document.Document
 	log              *document.Element
+	logCounts        map[string]int
 	logPopup         *document.Element
 	logEntryTemplate *document.Element
 	uiMan            ui.Manager
 	logging          *editor_logging.Logging
 	outerInterface   common_interfaces.Focusable
 	inPopup          bool
+	entries          map[string][]editor_logging.Message
+	filter           string
+	query            string
+	collapse         bool
+	autoScroll       bool
+	refreshQueued    bool
 }
 
 func (b *StatusBar) Initialize(host *engine.Host, logging *editor_logging.Logging, outerInterface common_interfaces.Focusable) error {
@@ -70,8 +55,22 @@ func (b *StatusBar) Initialize(host *engine.Host, logging *editor_logging.Loggin
 	var err error
 	b.doc, err = markup.DocumentFromHTMLAsset(&b.uiMan, "editor/ui/global/status_bar.go.html",
 		nil, map[string]func(*document.Element){
-			"openLogWindow":      b.openLogWindow,
-			"closePopup":         b.closePopup,
+			"openLogWindow": b.openLogWindow,
+			"searchLogs": func(e *document.Element) {
+				b.query = strings.ToLower(strings.TrimSpace(e.UI.ToInput().Text()))
+				b.renderLog(true)
+			},
+			"closePopup":   b.closePopup,
+			"filterLogs":   func(e *document.Element) { b.filter = e.Attribute("data-level"); b.renderLog(true) },
+			"collapseLogs": func(e *document.Element) { b.collapse = e.UI.ToCheckbox().IsChecked(); b.renderLog(false) },
+			"autoScrollLogs": func(e *document.Element) {
+				b.autoScroll = e.UI.ToCheckbox().IsChecked()
+				if b.autoScroll {
+					b.scrollToEnd()
+				}
+			},
+			"clearLogs":          b.clearLogs,
+			"copyLogs":           b.copyLogs,
 			"rightClickLogEntry": b.rightClickLogEntry,
 		})
 	b.setupUIReferences()
@@ -95,6 +94,11 @@ func (b *StatusBar) IsFocusedOnInput() bool {
 func (b *StatusBar) setupUIReferences() {
 	defer tracing.NewRegion("StatusBar.setupUIReferences").End()
 	b.log, _ = b.doc.GetElementById("log")
+	b.logCounts = make(map[string]int, 3)
+	b.entries = make(map[string][]editor_logging.Message, 4)
+	b.autoScroll = true
+	auto, _ := b.doc.GetElementById("autoScrollLogs")
+	auto.UI.ToCheckbox().SetCheckedWithoutEvent(true)
 	b.logPopup, _ = b.doc.GetElementById("logPopup")
 	b.logEntryTemplate, _ = b.doc.GetElementById("logEntryTemplate")
 	b.logPopup.UI.Hide()
@@ -103,26 +107,167 @@ func (b *StatusBar) setupUIReferences() {
 func (b *StatusBar) bindToSlog() {
 	defer tracing.NewRegion("StatusBar.bindToSlog").End()
 	wb := weak.Make(b)
-	b.logging.OnNewLog = func(msg editor_logging.Message) {
+	b.logging.Bind(func(msg editor_logging.Message) {
 		bar := wb.Value()
 		if bar == nil {
 			return
 		}
-		b.uiMan.Host.RunOnMainThread(func() {
-			bar.doc.SetElementClasses(bar.log, msg.Category+"Status")
+		generation := bar.logGeneration.Load()
+		bar.uiMan.Host.RunOnMainThread(func() {
+			// A worker can queue a message just before Clear runs on the UI thread.
+			if generation != bar.logGeneration.Load() {
+				return
+			}
+			category := logCategory(msg.Category)
+			bar.countLog(category)
+			bar.doc.SetElementClassesWithoutApply(bar.log, category+"Status")
+			bar.doc.ApplySubtreeStyles(bar.log)
 			bar.setLog(msg.Message)
-			elm := b.doc.DuplicateElement(b.logEntryTemplate)
-			elm.Children[0].UI.ToLabel().SetText(msg.ToString())
-			b.doc.SetElementClassesWithoutApply(elm, "logLine", msg.Category)
-			parent := elm.Parent.Value()
-			if len(parent.Children) > maxLogEntries {
-				// +1 because template is 0
-				for i := 1; i <= len(parent.Children)-maxLogEntries; i++ {
-					b.doc.RemoveElement(parent.Children[i])
-				}
+			bar.record(category, msg)
+			if bar.inPopup && !bar.refreshQueued && (bar.filter == "" || bar.filter == category) {
+				bar.refreshQueued = true
+				bar.uiMan.Host.RunNextFrame(func() {
+					bar.refreshQueued = false
+					if bar.inPopup {
+						bar.renderLog(false)
+					}
+				})
 			}
 		})
+	})
+}
+
+func logCategory(level string) string {
+	if level == "warn" || level == "error" {
+		return level
 	}
+	return "info"
+}
+
+// Keep the newest 100 messages per view. A burst of debug output should
+// not evict an error from the Errors view.
+func (b *StatusBar) record(category string, msg editor_logging.Message) {
+	for _, key := range []string{"", category} {
+		entries := b.entries[key]
+		if len(entries) == maxLogEntries {
+			copy(entries, entries[1:])
+			entries = entries[:maxLogEntries-1]
+		}
+		b.entries[key] = append(entries, msg)
+	}
+}
+
+type logRow struct{ category, text string }
+
+func logRows(entries []editor_logging.Message, collapse bool) []logRow {
+	rows := make([]logRow, 0, len(entries))
+	for i := 0; i < len(entries); {
+		m := entries[i]
+		end := i + 1
+		for collapse && end < len(entries) {
+			other := entries[end]
+			if other.Category != m.Category || other.Message != m.Message || other.Trace != m.Trace || !maps.Equal(other.Data, m.Data) {
+				break
+			}
+			end++
+		}
+		text := m.ToString()
+		if end > i+1 {
+			text = "×" + strconv.Itoa(end-i) + "  " + text
+		}
+		rows = append(rows, logRow{logCategory(m.Category), text})
+		i = end
+	}
+	return rows
+}
+
+func filterLogRows(rows []logRow, query string) []logRow {
+	if query == "" {
+		return rows
+	}
+	matches := rows[:0]
+	for _, row := range rows {
+		if strings.Contains(strings.ToLower(row.text), query) {
+			matches = append(matches, row)
+		}
+	}
+	return matches
+}
+
+func (b *StatusBar) renderLog(jump bool) {
+	for _, btn := range b.doc.GetElementsByGroup("logLevels") {
+		if btn.Attribute("data-level") == b.filter {
+			b.doc.SetElementClassesWithoutApply(btn, "active")
+		} else {
+			b.doc.SetElementClassesWithoutApply(btn)
+		}
+		b.doc.ApplySubtreeStyles(btn)
+	}
+	rows := filterLogRows(logRows(b.entries[b.filter], b.collapse), b.query)
+	list := b.logEntryTemplate.Parent.Value()
+	for i, row := range rows {
+		if len(list.Children) <= i+1 {
+			b.doc.DuplicateElement(b.logEntryTemplate)
+		}
+		el := list.Children[i+1]
+		el.InnerLabel().SetText(row.text)
+		b.doc.SetElementClassesWithoutApply(el, "logLine", row.category)
+		b.doc.ApplySubtreeStyles(el)
+		el.UI.Show()
+	}
+	for _, el := range list.Children[len(rows)+1:] {
+		el.UI.Hide()
+	}
+	empty, _ := b.doc.GetElementById("emptyLog")
+	empty.UI.SetVisibility(len(rows) == 0)
+	if jump || b.autoScroll {
+		b.scrollToEnd()
+	}
+}
+
+func (b *StatusBar) scrollToEnd() {
+	pnl := b.logEntryTemplate.Parent.Value().UIPanel
+	b.uiMan.Host.RunAfterFrames(2, func() {
+		if b.inPopup {
+			pnl.SetScrollY(float32(pnl.MaxScroll().Y()))
+		}
+	})
+}
+
+func (b *StatusBar) copyLogs(*document.Element) {
+	var lines []string
+	for _, el := range b.logEntryTemplate.Parent.Value().Children[1:] {
+		if el.UI.IsActive() {
+			lines = append(lines, el.InnerLabel().Text())
+		}
+	}
+	if len(lines) > 0 {
+		b.uiMan.Host.Window.CopyToClipboard(strings.Join(lines, "\n"))
+	}
+}
+
+func (b *StatusBar) clearLogs(*document.Element) {
+	b.logGeneration.Add(1)
+	b.logging.Clear()
+	clear(b.entries)
+	clear(b.logCounts)
+	for _, level := range []string{"error", "warn", "info"} {
+		count, _ := b.doc.GetElementById(level + "Count")
+		count.InnerLabel().SetText("0")
+		b.doc.SetElementClasses(count.Parent.Value(), "logCount")
+	}
+	b.doc.SetElementClasses(b.log)
+	b.log.InnerLabel().SetText("No logs")
+	b.renderLog(true)
+}
+
+func (b *StatusBar) countLog(category string) {
+	b.logCounts[category]++
+	count, _ := b.doc.GetElementById(category + "Count")
+	if b.logCounts[category] == 1 {
+		b.doc.SetElementClasses(count.Parent.Value(), "logCount", category+"Status")
+	}
+	count.InnerLabel().SetText(strconv.Itoa(b.logCounts[category]))
 }
 
 func (b *StatusBar) setLog(msg string) {
@@ -136,7 +281,7 @@ func (b *StatusBar) setLog(msg string) {
 	}
 }
 
-func (b *StatusBar) openLogWindow(*document.Element) {
+func (b *StatusBar) openLogWindow(e *document.Element) {
 	defer tracing.NewRegion("StatusBar.openLogWindow").End()
 	if b.inPopup {
 		return
@@ -144,15 +289,16 @@ func (b *StatusBar) openLogWindow(*document.Element) {
 	b.inPopup = true
 	b.logPopup.UI.Show()
 	b.logEntryTemplate.UI.Hide()
-	pnl := b.logPopup.UI.ToPanel()
-	b.uiMan.Host.RunAfterFrames(2, func() {
-		pnl.SetScrollY(pnl.MaxScroll().Y())
-	})
+	b.filter = e.Attribute("data-level")
+	b.renderLog(true)
 	b.outerInterface.BlurInterface()
 }
 
 func (b *StatusBar) closePopup(*document.Element) {
 	defer tracing.NewRegion("StatusBar.closePopup").End()
+	if !b.inPopup {
+		return
+	}
 	b.logPopup.UI.Hide()
 	b.outerInterface.FocusInterface()
 	b.inPopup = false
@@ -168,6 +314,20 @@ func (b *StatusBar) rightClickLogEntry(e *document.Element) {
 		{
 			Label: "Copy to clipboard",
 			Call:  func() { b.uiMan.Host.Window.CopyToClipboard(text) },
+		},
+		{
+			Label: "Open log file",
+			Call: func() {
+				path, err := logging.LogFilePath()
+				if err != nil {
+					slog.Error("failed to locate the log file path", "error", err)
+					return
+				}
+				if err := filesystem.OpenFileInTextEditor(path); err != nil {
+					slog.Error("failed to open the log file",
+						"path", path, "error", err)
+				}
+			},
 		},
 	}
 	pos := b.uiMan.Host.Window.Mouse.ScreenPosition()

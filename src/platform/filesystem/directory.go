@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* directory.go                                                               */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package filesystem
@@ -157,20 +127,50 @@ func CopyDirectory(src, dst string) error {
 	return nil
 }
 
-func OpenFileBrowserToFolder(path string) error {
-	err := openFileBrowserCommand(filepath.ToSlash(path)).Run()
+func OpenFileInTextEditor(path string) error {
+	err := openFileInTextEditor(filepath.ToSlash(path)).Run()
 	if err != nil {
 		slog.Error("failed to open the file browser", "error", err)
 	}
 	return err
 }
 
+func OpenFileBrowserToFolder(path string) error {
+	err := openFolder(path)
+	if err != nil {
+		slog.Error("failed to open the file browser", "error", err)
+	}
+	return err
+}
+
+func OpenFileBrowserToItem(path string) error {
+	target := filepath.Clean(path)
+	err := openFileBrowserSelectCommand(target).Run()
+	if err == nil {
+		return nil
+	}
+
+	// NOTE: kaijuEngine saves imported files as uuid (no extension)
+	// -> openFileBrowserSelectCommand() can fail because of it
+	// -> try openening "parent folder" can then select the file
+	if fi, statErr := os.Stat(target); statErr == nil && !fi.IsDir() {
+		target = filepath.Dir(target)
+	}
+	openErr := openFolder(target)
+	if openErr == nil {
+		return nil
+	}
+	slog.Error("failed to open file in file browser", "path", target, "error", openErr)
+
+	return err
+}
+
 func OpenFileDialogWindow(startPath string, extensions []DialogExtension, ok func(path string), cancel func(), windowHandle unsafe.Pointer) error {
-	return openFileDialogWindow(startPath, extensions, ok, cancel, windowHandle)
+	return singleDialog(DialogOptions{StartingPath: startPath, Extensions: extensions}, ok, cancel, windowHandle)
 }
 
 func OpenSaveFileDialogWindow(startPath string, fileName string, extensions []DialogExtension, ok func(path string), cancel func(), windowHandle unsafe.Pointer) error {
-	return openSaveFileDialogWindow(startPath, fileName, extensions, ok, cancel, windowHandle)
+	return singleDialog(DialogOptions{Mode: DialogSaveFile, StartingPath: startPath, FileName: fileName, Extensions: extensions}, ok, cancel, windowHandle)
 }
 
 func Zip(srcDir, outFile string, skipFiles, skipFolders, skipExtensions []string) error {
@@ -192,12 +192,13 @@ func Zip(srcDir, outFile string, skipFiles, skipFolders, skipExtensions []string
 		if err != nil {
 			return err
 		}
+		relPath = filepath.ToSlash(relPath)
 		if d.IsDir() && slices.Contains(skipFolders, relPath) {
 			return filepath.SkipDir
 		}
 		if !d.IsDir() {
 			ext := filepath.Ext(d.Name())
-			if slices.Contains(skipExtensions, ext) {
+			if slices.Contains(skipFiles, relPath) || slices.Contains(skipExtensions, ext) {
 				return nil
 			}
 		}
@@ -221,6 +222,12 @@ func Zip(srcDir, outFile string, skipFiles, skipFolders, skipExtensions []string
 }
 
 func Unzip(src, dest string) error {
+	return UnzipExcept(src, dest)
+}
+
+// UnzipExcept extracts an archive while skipping the named top-level entries
+// and their contents. Names are matched case-insensitively.
+func UnzipExcept(src, dest string, skipRoots ...string) error {
 	r, err := zip.OpenReader(src)
 	if err != nil {
 		return err
@@ -229,10 +236,18 @@ func Unzip(src, dest string) error {
 	if err := os.MkdirAll(dest, 0755); err != nil {
 		return err
 	}
+	prefix := filepath.Clean(dest) + string(os.PathSeparator)
 	for _, f := range r.File {
 		fpath := filepath.Join(dest, f.Name)
-		if !strings.HasPrefix(fpath, filepath.Clean(dest)+string(os.PathSeparator)) {
+		rel, ok := strings.CutPrefix(fpath, prefix)
+		if !ok {
 			return fmt.Errorf("illegal file path: %s", f.Name)
+		}
+		root, _, _ := strings.Cut(rel, string(os.PathSeparator))
+		if slices.ContainsFunc(skipRoots, func(name string) bool {
+			return strings.EqualFold(root, name)
+		}) {
+			continue
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(fpath, f.Mode()); err != nil {

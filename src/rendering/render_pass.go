@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* render_pass.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -39,11 +9,13 @@ package rendering
 import (
 	"encoding/json"
 	"errors"
-	vk "kaijuengine.com/rendering/vulkan"
-	"kaijuengine.com/rendering/vulkan_const"
 	"log/slog"
 	"math"
 	"strconv"
+
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/rendering/gpu_enums"
+	"kaijuengine.com/rendering/gpu_types"
 )
 
 type RenderPassData struct {
@@ -90,6 +62,14 @@ type RenderPassAttachmentImageClear struct {
 	A       float32
 	Depth   float32
 	Stencil uint32
+	IsDepth bool
+}
+
+func (c *RenderPassAttachmentImageClear) setColor(color matrix.Color) {
+	c.R = float32(color.R())
+	c.G = float32(color.G())
+	c.B = float32(color.B())
+	c.A = float32(color.A())
 }
 
 type RenderPassSubpassDescription struct {
@@ -135,9 +115,21 @@ type RenderPassDataCompiled struct {
 	AttachmentDescriptions []RenderPassAttachmentDescriptionCompiled
 	SubpassDescriptions    []RenderPassSubpassDescriptionCompiled
 	SubpassDependencies    []RenderPassSubpassDependencyCompiled
-	ImageClears            []vk.ClearValue
+	ImageClears            []RenderPassAttachmentImageClear
 	Subpass                []RenderPassSubpassDataCompiled
 	SkipCombine            bool
+	depthPyramid           bool
+	currentDepth           bool
+}
+
+func (r *RenderPassDataCompiled) setClearColor(color matrix.Color) bool {
+	for i := range r.ImageClears {
+		if !r.ImageClears[i].IsDepth {
+			r.ImageClears[i].setColor(color)
+			return true
+		}
+	}
+	return false
 }
 
 type RenderPassSubpassDataCompiled struct {
@@ -147,14 +139,14 @@ type RenderPassSubpassDataCompiled struct {
 }
 
 type RenderPassAttachmentDescriptionCompiled struct {
-	Format         GPUFormat
-	Samples        GPUSampleCountFlags
-	LoadOp         GPUAttachmentLoadOp
-	StoreOp        GPUAttachmentStoreOp
-	StencilLoadOp  GPUAttachmentLoadOp
-	StencilStoreOp GPUAttachmentStoreOp
-	InitialLayout  GPUImageLayout
-	FinalLayout    GPUImageLayout
+	Format         gpu_types.Format
+	Samples        gpu_types.SampleCountFlags
+	LoadOp         gpu_types.AttachmentLoadOp
+	StoreOp        gpu_types.AttachmentStoreOp
+	StencilLoadOp  gpu_types.AttachmentLoadOp
+	StencilStoreOp gpu_types.AttachmentStoreOp
+	InitialLayout  gpu_types.ImageLayout
+	FinalLayout    gpu_types.ImageLayout
 	Image          RenderPassAttachmentImageCompiled
 }
 
@@ -171,16 +163,16 @@ type RenderPassAttachmentImageCompiled struct {
 	ExistingImage  string
 	MipLevels      uint32
 	LayerCount     uint32
-	Tiling         GPUImageTiling
-	Filter         GPUFilter
-	Usage          GPUImageUsageFlags
-	MemoryProperty GPUMemoryPropertyFlags
-	Aspect         GPUImageAspectFlags
-	Access         GPUAccessFlags
+	Tiling         gpu_types.ImageTiling
+	Filter         gpu_types.Filter
+	Usage          gpu_types.ImageUsageFlags
+	MemoryProperty gpu_types.MemoryPropertyFlags
+	Aspect         gpu_types.ImageAspectFlags
+	Access         gpu_types.AccessFlags
 }
 
 type RenderPassSubpassDescriptionCompiled struct {
-	PipelineBindPoint         vulkan_const.PipelineBindPoint
+	PipelineBindPoint         gpu_enums.PipelineBindPoint
 	ColorAttachmentReferences []RenderPassAttachmentReferenceCompiled
 	InputAttachmentReferences []RenderPassAttachmentReferenceCompiled
 	ResolveAttachments        []RenderPassAttachmentReferenceCompiled
@@ -190,17 +182,17 @@ type RenderPassSubpassDescriptionCompiled struct {
 
 type RenderPassAttachmentReferenceCompiled struct {
 	Attachment uint32
-	Layout     vulkan_const.ImageLayout
+	Layout     gpu_types.ImageLayout
 }
 
 type RenderPassSubpassDependencyCompiled struct {
 	SrcSubpass      uint32
 	DstSubpass      uint32
-	SrcStageMask    vk.PipelineStageFlags
-	DstStageMask    vk.PipelineStageFlags
-	SrcAccessMask   vk.AccessFlags
-	DstAccessMask   vk.AccessFlags
-	DependencyFlags vk.DependencyFlags
+	SrcStageMask    gpu_types.PipelineStageFlags
+	DstStageMask    gpu_types.PipelineStageFlags
+	SrcAccessMask   gpu_types.AccessFlags
+	DstAccessMask   gpu_types.AccessFlags
+	DependencyFlags gpu_enums.DependencyFlags
 }
 
 func NewRenderPassData(src string) (RenderPassData, error) {
@@ -220,64 +212,69 @@ func (d *RenderPassData) Compile(device *GPUDevice) RenderPassDataCompiled {
 		SubpassDependencies:    make([]RenderPassSubpassDependencyCompiled, len(d.SubpassDependencies)),
 		SkipCombine:            d.SkipCombine,
 	}
-	c.ImageClears = make([]vk.ClearValue, 0, len(d.AttachmentDescriptions))
+	c.ImageClears = make([]RenderPassAttachmentImageClear, 0, len(d.AttachmentDescriptions))
 	for i := range d.AttachmentDescriptions {
 		a := &c.AttachmentDescriptions[i]
 		b := &d.AttachmentDescriptions[i]
-		a.Format = b.FormatToVK(device)
-		a.Samples = b.SamplesToVK(&device.PhysicalDevice)
-		a.LoadOp = b.LoadOpToVK()
-		a.StoreOp = b.StoreOpToVK()
-		a.StencilLoadOp = b.StencilLoadOpToVK()
-		a.StencilStoreOp = b.StencilStoreOpToVK()
-		a.InitialLayout = b.InitialLayoutToVK()
-		a.FinalLayout = b.FinalLayoutToVK()
+		a.Format = b.FormatToGpu(device)
+		a.Samples = b.SamplesToGpu(&device.PhysicalDevice)
+		a.LoadOp = b.LoadOpToGpu()
+		a.StoreOp = b.StoreOpToGpu()
+		a.StencilLoadOp = b.StencilLoadOpToGpu()
+		a.StencilStoreOp = b.StencilStoreOpToGpu()
+		a.InitialLayout = b.InitialLayoutToGpu()
+		a.FinalLayout = b.FinalLayoutToGpu()
 		a.Image.MipLevels = b.Image.MipLevels
 		a.Image.LayerCount = b.Image.LayerCount
 		a.Image.Name = b.Image.Name
 		a.Image.ExistingImage = b.Image.ExistingImage
 		if !b.Image.IsInvalid() {
-			a.Image.Tiling = b.Image.TilingToVK()
-			a.Image.Filter = b.Image.FilterToVK()
-			a.Image.Usage = b.Image.UsageToVK()
-			a.Image.MemoryProperty = b.Image.MemoryPropertyToVK()
-			a.Image.Aspect = b.Image.AspectToVK()
-			a.Image.Access = b.Image.AccessToVK()
-			clear := vk.ClearValue{}
-			isDepth := a.IsDepthFormat()
-			bClear := b.Image.Clear
-			if isDepth {
-				clear.SetDepthStencil(bClear.Depth, bClear.Stencil)
-			} else {
-				clear.SetColor([]float32{bClear.R, bClear.G, bClear.B, bClear.A})
+			a.Image.Tiling = b.Image.TilingToGpu()
+			a.Image.Filter = b.Image.FilterToGpu()
+			a.Image.Usage = b.Image.UsageToGpu()
+			a.Image.MemoryProperty = b.Image.MemoryPropertyToGpu()
+			a.Image.Aspect = b.Image.AspectToGpu()
+			a.Image.Access = b.Image.AccessToGpu()
+			if d.Name == "opaque" && a.Image.Name == "opaque.color" {
+				// OIT reads the opaque image before the composite subpass
+				// blends into it. This also upgrades older opaque passes.
+				a.Image.Usage |= gpu_types.ImageUsageInputAttachmentBit | gpu_types.ImageUsageSampledBit
 			}
-			c.ImageClears = append(c.ImageClears, clear)
+			if d.Name == "opaque" && a.Image.Name == "opaque.depth" {
+				// Project copies of the opaque producer can predate depth
+				// inputs in the built-in transparency passes.
+				a.Image.Usage |= gpu_types.ImageUsageInputAttachmentBit
+				c.depthPyramid = configureOpaqueDepth(device, a)
+				c.currentDepth = c.depthPyramid && currentDepthEnabled()
+			}
+			b.Image.Clear.IsDepth = a.IsDepthFormat()
+			c.ImageClears = append(c.ImageClears, b.Image.Clear)
 		}
 	}
 	c.Subpass = make([]RenderPassSubpassDataCompiled, 0, max(len(d.SubpassDependencies)-1, 0))
 	for i := range d.SubpassDescriptions {
 		a := &c.SubpassDescriptions[i]
 		b := &d.SubpassDescriptions[i]
-		a.PipelineBindPoint = b.PipelineBindPointToVK()
+		a.PipelineBindPoint = b.PipelineBindPointToGpu()
 		a.ColorAttachmentReferences = make([]RenderPassAttachmentReferenceCompiled, len(b.ColorAttachmentReferences))
 		for j := range b.ColorAttachmentReferences {
 			a.ColorAttachmentReferences[j].Attachment = b.ColorAttachmentReferences[j].Attachment
-			a.ColorAttachmentReferences[j].Layout = b.ColorAttachmentReferences[j].LayoutToVK().toVulkan()
+			a.ColorAttachmentReferences[j].Layout = b.ColorAttachmentReferences[j].LayoutToGpu()
 		}
 		a.InputAttachmentReferences = make([]RenderPassAttachmentReferenceCompiled, len(b.InputAttachmentReferences))
 		for j := range b.InputAttachmentReferences {
 			a.InputAttachmentReferences[j].Attachment = b.InputAttachmentReferences[j].Attachment
-			a.InputAttachmentReferences[j].Layout = b.InputAttachmentReferences[j].LayoutToVK().toVulkan()
+			a.InputAttachmentReferences[j].Layout = b.InputAttachmentReferences[j].LayoutToGpu()
 		}
 		a.ResolveAttachments = make([]RenderPassAttachmentReferenceCompiled, len(b.ResolveAttachments))
 		for j := range b.ResolveAttachments {
 			a.ResolveAttachments[j].Attachment = b.ResolveAttachments[j].Attachment
-			a.ResolveAttachments[j].Layout = b.ResolveAttachments[j].LayoutToVK().toVulkan()
+			a.ResolveAttachments[j].Layout = b.ResolveAttachments[j].LayoutToGpu()
 		}
 		a.DepthStencilAttachment = make([]RenderPassAttachmentReferenceCompiled, len(b.DepthStencilAttachment))
 		for j := range b.DepthStencilAttachment {
 			a.DepthStencilAttachment[j].Attachment = b.DepthStencilAttachment[j].Attachment
-			a.DepthStencilAttachment[j].Layout = b.DepthStencilAttachment[j].LayoutToVK().toVulkan()
+			a.DepthStencilAttachment[j].Layout = b.DepthStencilAttachment[j].LayoutToGpu()
 		}
 		a.PreserveAttachments = make([]uint32, len(b.PreserveAttachments))
 		copy(a.PreserveAttachments, b.PreserveAttachments)
@@ -311,11 +308,11 @@ func (d *RenderPassData) Compile(device *GPUDevice) RenderPassDataCompiled {
 		} else {
 			a.DstSubpass = uint32(b.DstSubpass)
 		}
-		a.SrcStageMask = b.SrcStageMaskToVK()
-		a.DstStageMask = b.DstStageMaskToVK()
-		a.SrcAccessMask = b.SrcAccessMaskToVK().toVulkan()
-		a.DstAccessMask = b.DstAccessMaskToVK().toVulkan()
-		a.DependencyFlags = b.DependencyFlagsToVK()
+		a.SrcStageMask = b.SrcStageMaskToGpu()
+		a.DstStageMask = b.DstStageMaskToGpu()
+		a.SrcAccessMask = b.SrcAccessMaskToGpu()
+		a.DstAccessMask = b.DstAccessMaskToGpu()
+		a.DependencyFlags = b.DependencyFlagsToGpu()
 	}
 	if len(c.Subpass) != len(d.SubpassDescriptions)-1 {
 		slog.Error("one or more of your d.SubpassDescriptions[1:] haven't been setup")
@@ -323,88 +320,88 @@ func (d *RenderPassData) Compile(device *GPUDevice) RenderPassDataCompiled {
 	return c
 }
 
-func (ai *RenderPassAttachmentImage) TilingToVK() GPUImageTiling {
-	return imageTilingToVK(ai.Tiling)
+func (ai *RenderPassAttachmentImage) TilingToGpu() gpu_types.ImageTiling {
+	return imageTilingToGpu(ai.Tiling)
 }
 
-func (ai *RenderPassAttachmentImage) FilterToVK() GPUFilter {
-	return filterToVK(ai.Filter)
+func (ai *RenderPassAttachmentImage) FilterToGpu() gpu_types.Filter {
+	return filterToGpu(ai.Filter)
 }
 
-func (ai *RenderPassAttachmentImage) UsageToVK() GPUImageUsageFlags {
-	return imageUsageFlagsToVK(ai.Usage)
+func (ai *RenderPassAttachmentImage) UsageToGpu() gpu_types.ImageUsageFlags {
+	return imageUsageFlagsToGpu(ai.Usage)
 }
 
-func (ai *RenderPassAttachmentImage) MemoryPropertyToVK() GPUMemoryPropertyFlags {
-	return memoryPropertyFlagsToVK(ai.MemoryProperty)
+func (ai *RenderPassAttachmentImage) MemoryPropertyToGpu() gpu_types.MemoryPropertyFlags {
+	return memoryPropertyFlagsToGpu(ai.MemoryProperty)
 }
 
-func (ai *RenderPassAttachmentImage) AspectToVK() GPUImageAspectFlags {
-	return imageAspectFlagsToVK(ai.Aspect)
+func (ai *RenderPassAttachmentImage) AspectToGpu() gpu_types.ImageAspectFlags {
+	return imageAspectFlagsToGpu(ai.Aspect)
 }
 
-func (ai *RenderPassAttachmentImage) AccessToVK() GPUAccessFlags {
-	return accessFlagsToVK(ai.Access)
+func (ai *RenderPassAttachmentImage) AccessToGpu() gpu_types.AccessFlags {
+	return accessFlagsToGpu(ai.Access)
 }
 
-func (ad *RenderPassAttachmentDescription) FormatToVK(device *GPUDevice) GPUFormat {
-	return formatToVK(ad.Format, device)
+func (ad *RenderPassAttachmentDescription) FormatToGpu(device *GPUDevice) gpu_types.Format {
+	return formatToGpu(ad.Format, device)
 }
 
-func (ad *RenderPassAttachmentDescription) SamplesToVK(device *GPUPhysicalDevice) GPUSampleCountFlags {
-	return sampleCountToVK(ad.Samples, device)
+func (ad *RenderPassAttachmentDescription) SamplesToGpu(device *GPUPhysicalDevice) gpu_types.SampleCountFlags {
+	return sampleCountToGpu(ad.Samples, device)
 }
 
-func (ad *RenderPassAttachmentDescription) LoadOpToVK() GPUAttachmentLoadOp {
-	return attachmentLoadOpToVK(ad.LoadOp)
+func (ad *RenderPassAttachmentDescription) LoadOpToGpu() gpu_types.AttachmentLoadOp {
+	return attachmentLoadOpToGpu(ad.LoadOp)
 }
 
-func (ad *RenderPassAttachmentDescription) StoreOpToVK() GPUAttachmentStoreOp {
-	return attachmentStoreOpToVK(ad.StoreOp)
+func (ad *RenderPassAttachmentDescription) StoreOpToGpu() gpu_types.AttachmentStoreOp {
+	return attachmentStoreOpToGpu(ad.StoreOp)
 }
 
-func (ad *RenderPassAttachmentDescription) StencilLoadOpToVK() GPUAttachmentLoadOp {
-	return attachmentLoadOpToVK(ad.StencilLoadOp)
+func (ad *RenderPassAttachmentDescription) StencilLoadOpToGpu() gpu_types.AttachmentLoadOp {
+	return attachmentLoadOpToGpu(ad.StencilLoadOp)
 }
 
-func (ad *RenderPassAttachmentDescription) StencilStoreOpToVK() GPUAttachmentStoreOp {
-	return attachmentStoreOpToVK(ad.StencilStoreOp)
+func (ad *RenderPassAttachmentDescription) StencilStoreOpToGpu() gpu_types.AttachmentStoreOp {
+	return attachmentStoreOpToGpu(ad.StencilStoreOp)
 }
 
-func (ad *RenderPassAttachmentDescription) InitialLayoutToVK() GPUImageLayout {
-	return imageLayoutToVK(ad.InitialLayout)
+func (ad *RenderPassAttachmentDescription) InitialLayoutToGpu() gpu_types.ImageLayout {
+	return imageLayoutToGpu(ad.InitialLayout)
 }
 
-func (ad *RenderPassAttachmentDescription) FinalLayoutToVK() GPUImageLayout {
-	return imageLayoutToVK(ad.FinalLayout)
+func (ad *RenderPassAttachmentDescription) FinalLayoutToGpu() gpu_types.ImageLayout {
+	return imageLayoutToGpu(ad.FinalLayout)
 }
 
-func (ad *RenderPassAttachmentReference) LayoutToVK() GPUImageLayout {
-	return imageLayoutToVK(ad.Layout)
+func (ad *RenderPassAttachmentReference) LayoutToGpu() gpu_types.ImageLayout {
+	return imageLayoutToGpu(ad.Layout)
 }
 
-func (ad *RenderPassSubpassDescription) PipelineBindPointToVK() vulkan_const.PipelineBindPoint {
-	return pipelineBindPointToVK(ad.PipelineBindPoint)
+func (ad *RenderPassSubpassDescription) PipelineBindPointToGpu() gpu_enums.PipelineBindPoint {
+	return pipelineBindPointToGpu(ad.PipelineBindPoint)
 }
 
-func (sd *RenderPassSubpassDependency) SrcStageMaskToVK() vk.PipelineStageFlags {
-	return pipelineStageFlagsToVK(sd.SrcStageMask)
+func (sd *RenderPassSubpassDependency) SrcStageMaskToGpu() gpu_types.PipelineStageFlags {
+	return pipelineStageFlagsToGpu(sd.SrcStageMask)
 }
 
-func (sd *RenderPassSubpassDependency) DstStageMaskToVK() vk.PipelineStageFlags {
-	return pipelineStageFlagsToVK(sd.DstStageMask)
+func (sd *RenderPassSubpassDependency) DstStageMaskToGpu() gpu_types.PipelineStageFlags {
+	return pipelineStageFlagsToGpu(sd.DstStageMask)
 }
 
-func (sd *RenderPassSubpassDependency) SrcAccessMaskToVK() GPUAccessFlags {
-	return accessFlagsToVK(sd.SrcAccessMask)
+func (sd *RenderPassSubpassDependency) SrcAccessMaskToGpu() gpu_types.AccessFlags {
+	return accessFlagsToGpu(sd.SrcAccessMask)
 }
 
-func (sd *RenderPassSubpassDependency) DstAccessMaskToVK() GPUAccessFlags {
-	return accessFlagsToVK(sd.DstAccessMask)
+func (sd *RenderPassSubpassDependency) DstAccessMaskToGpu() gpu_types.AccessFlags {
+	return accessFlagsToGpu(sd.DstAccessMask)
 }
 
-func (sd *RenderPassSubpassDependency) DependencyFlagsToVK() vk.DependencyFlags {
-	return dependencyFlagsToVK(sd.DependencyFlags)
+func (sd *RenderPassSubpassDependency) DependencyFlagsToGpu() gpu_enums.DependencyFlags {
+	return dependencyFlagsToGpu(sd.DependencyFlags)
 }
 
 func (p *RenderPassAttachmentDescriptionCompiled) IsDepthFormat() bool {

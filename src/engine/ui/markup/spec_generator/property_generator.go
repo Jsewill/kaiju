@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* property_generator.go                                                      */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package spec_generator
@@ -66,6 +36,7 @@ var genProps = []propertyData{
 	{"align-self", "Specifies the alignment for selected items inside a flexible container"},
 	{"all", "Resets all properties (except unicode-bidi and direction)"},
 	{"animation", "A shorthand property for all the animation-* properties"},
+	{"animation-composition", "How a keyframe combines with the underlying value"},
 	{"animation-delay", "Specifies a delay for the start of an animation"},
 	{"animation-direction", "Specifies whether an animation should be played forwards, backwards or in alternate cycles"},
 	{"animation-duration", "Specifies how long an animation should take to complete one cycle"},
@@ -241,6 +212,7 @@ var genProps = []propertyData{
 	{"justify-self", "Is set on the grid item. Specifies the alignment of the grid item in the inline direction"},
 	{"@keyframes", "Specifies the animation code"},
 	{"left", "Specifies the left position of a positioned element"},
+	{"kaiju-material", "Assigns a native Kaiju UI material"},
 	{"letter-spacing", "Increases or decreases the space between characters in a text"},
 	{"line-break", "Specifies how/if to break lines"},
 	{"line-height", "Sets the line height"},
@@ -382,6 +354,7 @@ var genProps = []propertyData{
 	{"transform-origin", "Allows you to change the position on transformed elements"},
 	{"transform-style", "Specifies how nested elements are rendered in 3D space"},
 	{"transition", "A shorthand property for all the transition-* properties"},
+	{"transition-behavior", "Whether to start transitions for discrete properties"},
 	{"transition-delay", "Specifies when the transition effect will start"},
 	{"transition-duration", "Specifies how many seconds or milliseconds a transition effect takes to complete"},
 	{"transition-property", "Specifies the name of the CSS property the transition effect is for"},
@@ -412,42 +385,16 @@ func writePropertyFile() error {
 	defer pf.Close()
 	pf.WriteString(`package properties
 
-import (
-	"kaijuengine.com/engine/ui/markup/css/rules"
-	"kaijuengine.com/engine/ui/markup/css/functions"
-	"kaijuengine.com/engine/ui/markup/markup"
-	"kaijuengine.com/engine/ui"
-)
+import "kaijuengine.com/engine/ui/markup/document"
 
-type Property interface {
-	Key() string
-	Process(panel *ui.Panel, elm document.DocumentElement, values []rules.PropertyValue, host *engine.Host) error
-}
-
-var PropertyMap = map[string]Property{
+func init(){document.LinkedPropertyMap=PropertyMap}
+var PropertyMap = map[string]document.CSSProperty{
 `)
 	for _, p := range genProps {
 		pf.WriteString(fmt.Sprintf(`	"%s": %s{},`, p.SafeName(), p.StructName()))
 		pf.WriteString("\n")
 	}
 	pf.WriteString(`}
-
-func runValueFuncs(panel *ui.Panel, values []rules.PropertyValue) []error {
-	problems := make([]error, 0)
-	for i, v := range values {
-		if v.IsFunction() {
-			if f, ok := functions.FunctionMap[v.Str]; ok {
-				if res, err := f.Process(panel, v); err == nil {
-					values[i].Str = res
-					values[i].Args = values[i].Args[:0]
-				} else {
-					problems = append(problems, err)
-				}
-			}
-		}
-	}
-	return problems
-}
 `)
 	return nil
 }
@@ -459,11 +406,30 @@ func writeProperties() error {
 	}
 	defer pf.Close()
 	pf.WriteString(`package properties
+
+import (
+	"kaijuengine.com/engine/ui/markup/document"
+)
+
+type PropertyBase struct{}
+
+func (PropertyBase) Sort() int {
+	return 0
+}
+
+
+// StyleImpact defaults to layout so new or partially implemented properties
+// cannot accidentally skip necessary layout work. Paint-only properties opt in
+// explicitly in css_property_impacts.go.
+func (PropertyBase) StyleImpact() document.StyleImpact {
+	return document.StyleImpactLayout
+}
+
 `)
 	for _, p := range genProps {
 		pf.WriteString(fmt.Sprintf(`
 // %s
-type %s struct{}
+type %s struct{ PropertyBase }
 
 func (p %s) Key() string { return "%s" }
 `, p.description, p.StructName(), p.StructName(), p.SafeName()))
@@ -482,11 +448,12 @@ func (p %s) Key() string { return "%s" }
 import (
 	"errors"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/rules"
-	"kaijuengine.com/engine/ui/markup/markup"
+	"kaijuengine.com/engine/ui/markup/css/style"
+	"kaijuengine.com/engine/ui/markup/document"
+ "kaijuengine.com/engine"
 )
 
-func (p %s) Process(panel *ui.Panel, elm document.DocumentElement, values []rules.PropertyValue, host *engine.Host) error {
+func (p %s) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
 	problems := []error{errors.New("%s not implemented")}
 	return problems[0]
 }

@@ -1,42 +1,13 @@
 /******************************************************************************/
 /* vk_config.go                                                               */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
+	"os"
 	"unsafe"
 
 	"kaijuengine.com/build"
@@ -44,8 +15,10 @@ import (
 	"kaijuengine.com/rendering/vulkan_const"
 )
 
+// Allow explicit driver-cost comparisons with the same debug binary.
+var useValidationLayers = build.Debug && os.Getenv("KAIJU_VULKAN_VALIDATION") != "0"
+
 const (
-	useValidationLayers  = build.Debug
 	BytesInPixel         = 4
 	MaxCommandPools      = 5
 	MaxSecondaryCommands = 25
@@ -69,7 +42,7 @@ func vertexGetBindingDescription(shader *Shader) []vk.VertexInputBindingDescript
 	desc := []vk.VertexInputBindingDescription{
 		{
 			Binding:   0,
-			Stride:    uint32(unsafe.Sizeof(*(*Vertex)(nil))),
+			Stride:    uint32(unsafe.Sizeof(gpuVertex{})),
 			InputRate: vulkan_const.VertexInputRateVertex,
 		},
 	}
@@ -83,43 +56,56 @@ func vertexGetBindingDescription(shader *Shader) []vk.VertexInputBindingDescript
 	return desc
 }
 
+var meshInputTypes = [baseVertexAttributeCount]string{"vec3", "vec3", "vec4", "vec2", "vec4", "ivec4", "vec4", "vec3"}
+
 func vertexGetAttributeDescription(shader *Shader) []vk.VertexInputAttributeDescription {
-	var desc [8]vk.VertexInputAttributeDescription
-	desc[0].Binding = 0
-	desc[0].Location = 0
-	desc[0].Format = vulkan_const.FormatR32g32b32Sfloat
-	desc[0].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).Position))
-	desc[1].Binding = 0
-	desc[1].Location = 1
-	desc[1].Format = vulkan_const.FormatR32g32b32Sfloat
-	desc[1].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).Normal))
-	desc[2].Binding = 0
-	desc[2].Location = 2
-	desc[2].Format = vulkan_const.FormatR32g32b32a32Sfloat
-	desc[2].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).Tangent))
-	desc[3].Binding = 0
-	desc[3].Location = 3
-	desc[3].Format = vulkan_const.FormatR32g32Sfloat
-	desc[3].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).UV0))
-	desc[4].Binding = 0
-	desc[4].Location = 4
-	desc[4].Format = vulkan_const.FormatR32g32b32a32Sfloat
-	desc[4].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).Color))
-	desc[5].Binding = 0
-	desc[5].Location = 5
-	desc[5].Format = vulkan_const.FormatR32g32b32a32Sint
-	desc[5].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).JointIds))
-	desc[6].Binding = 0
-	desc[6].Location = 6
-	desc[6].Format = vulkan_const.FormatR32g32b32a32Sfloat
-	desc[6].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).JointWeights))
-	desc[7].Binding = 0
-	desc[7].Location = 7
-	desc[7].Format = vulkan_const.FormatR32g32b32Sfloat
-	desc[7].Offset = uint32(unsafe.Offsetof((*Vertex)(nil).MorphTarget))
-	uniformDescriptions := shader.DriverData.AttributeDescriptions
-	descriptions := make([]vk.VertexInputAttributeDescription, 0, len(uniformDescriptions)+len(desc))
-	descriptions = append(descriptions, desc[:]...)
-	descriptions = append(descriptions, uniformDescriptions...)
-	return descriptions
+	// Preserve the eight mesh slots even for optimized shaders. Static,
+	// paged and packed shadow paths rewrite them by location.
+	offsets := [baseVertexAttributeCount]uintptr{
+		unsafe.Offsetof(gpuVertex{}.Position), unsafe.Offsetof(gpuVertex{}.Normal),
+		unsafe.Offsetof(gpuVertex{}.Tangent), unsafe.Offsetof(gpuVertex{}.UV0),
+		unsafe.Offsetof(gpuVertex{}.Color), unsafe.Offsetof(gpuVertex{}.JointIds),
+		unsafe.Offsetof(gpuVertex{}.JointWeights), unsafe.Offsetof(gpuVertex{}.MorphTarget),
+	}
+	instance := shader.DriverData.AttributeDescriptions
+	attrs := make([]vk.VertexInputAttributeDescription, baseVertexAttributeCount, baseVertexAttributeCount+len(instance))
+	for i, typ := range meshInputTypes {
+		attrs[i] = vk.VertexInputAttributeDescription{Binding: 0, Location: uint32(i), Format: defTypes[typ].format, Offset: uint32(offsets[i])}
+	}
+	return append(attrs, instance...)
+}
+
+func (s *ShaderDataCompiled) staticPBR() bool {
+	return s.Vertex == "pbr.vert.spv" &&
+		(s.Fragment == "pbr.frag.spv" || s.Fragment == "pbr_opaque.frag.spv" || s.Fragment == "pbr_masked.frag.spv")
+}
+
+// staticPBRBindings rewrites the temporary vertex input descriptions after
+// the ordinary pipeline has been created. All placements share the material
+// and light IDs. Only the model matrix advances with the instance index.
+func staticPBRBindings(shader *Shader, bindings []vk.VertexInputBindingDescription, attributes []vk.VertexInputAttributeDescription) []vk.VertexInputBindingDescription {
+	if !shader.data.staticPBR() ||
+		len(bindings) != 2 || len(attributes) != baseVertexAttributeCount+11 {
+		return nil
+	}
+	instance := attributes[baseVertexAttributeCount:]
+	// mat4, color, material factors, flags, four light IDs
+	offsets := [...]uint32{0, 16, 32, 48, 64, 80, 96, 100, 104, 108, 112}
+	for i, a := range instance {
+		format := vulkan_const.FormatR32g32b32a32Sfloat
+		if i == 6 {
+			format = vulkan_const.FormatR32Uint
+		} else if i > 6 {
+			format = vulkan_const.FormatR32Sint
+		}
+		if a.Binding != 1 || a.Location != uint32(baseVertexAttributeCount+i) || a.Offset != offsets[i] || a.Format != format {
+			return nil
+		}
+	}
+	bindings[1].Stride = 64
+	for i := 4; i < len(instance); i++ {
+		instance[i].Binding = 2
+		instance[i].Offset -= 64
+	}
+	return append(bindings, vk.VertexInputBindingDescription{Binding: 2, Stride: 0, InputRate: vulkan_const.VertexInputRateInstance})
 }

@@ -1,42 +1,13 @@
 /******************************************************************************/
 /* sprite.go                                                                  */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package sprite
 
 import (
+	"fmt"
 	"log/slog"
 	"weak"
 
@@ -47,6 +18,7 @@ import (
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/registry/shader_data_registry"
 	"kaijuengine.com/rendering"
+	"kaijuengine.com/rendering/textures"
 )
 
 const (
@@ -54,7 +26,7 @@ const (
 )
 
 var (
-	sFilter           = rendering.TextureFilterLinear
+	sFilter           = textures.TextureFilterLinear
 	sPixelPositioning = false
 )
 
@@ -75,13 +47,13 @@ type Sprite struct {
 	baseScale       matrix.Vec3
 	paused          bool
 	autoScaleZ      bool
-	enforcedBlended bool
+	renderMode      RenderMode
 	flipHorizontal  bool
 }
 
 func (s *Sprite) IsValid() bool { return len(s.drawings) > 0 }
 
-func (s *Sprite) Init(x, y, width, height float32, host *engine.Host, texture string, color matrix.Color) {
+func (s *Sprite) Init(x, y, width, height matrix.Float, host *engine.Host, texture string, color matrix.Color) {
 	tex, err := host.TextureCache().Texture(texture, sFilter)
 	if err != nil {
 		slog.Error("failed to find the requested texture", "texture", texture)
@@ -95,21 +67,64 @@ func (s *Sprite) Init(x, y, width, height float32, host *engine.Host, texture st
 	})
 }
 
-func (s *Sprite) InitFromTexture(x, y, width, height float32, host *engine.Host, texture *rendering.Texture, color matrix.Color) {
+// InitAuto sizes the sprite in world units from the texture's override or
+// project PPU. An empty key uses the entire texture; otherwise the named
+// frame supplies the UVs, dimensions and anchor. SetSize remains explicit.
+func (s *Sprite) InitAuto(x, y matrix.Float, host *engine.Host, texture, key string, color matrix.Color) error {
+	tex, err := host.TextureCache().Texture(texture, sFilter)
+	if err != nil {
+		return err
+	}
+	meta, err := assets.ReadTextureMeta(host.AssetDatabase(), texture)
+	if err != nil {
+		return err
+	}
+	px, py := tex.Width, tex.Height
+	var rect textures.SpriteRect
+	if key != "" {
+		var ok bool
+		rect, ok = meta.SpriteByKey(key)
+		if !ok || rect.Width <= 0 || rect.Height <= 0 {
+			return fmt.Errorf("unknown or invalid sprite %q in %q", key, texture)
+		}
+		px, py = rect.Width, rect.Height
+	}
+	w, h := textures.SpriteSize(0, 0, px, py, meta.ResolvePPU(host.PixelsPerUnit()))
+	s.baseInit(x, y, matrix.Float(w), matrix.Float(h), host)
+	d, err := s.buildDrawing(host, color, tex)
+	if err != nil {
+		return err
+	}
+	if key != "" {
+		d.Mesh = rendering.NewMeshSpriteQuad(host.MeshCache(), 1, 1, rect.EffectivePivot(), false, false, false)
+		uv := rect.ShaderUVs(tex.Width, tex.Height)
+		d.ShaderData.(*shader_data_registry.ShaderDataUnlit).UVs = matrix.NewVec4(uv[0], uv[1], uv[2], uv[3])
+	}
+	s.drawings = []rendering.Drawing{d}
+	host.Drawings.AddDrawing(d)
+	s.Entity.OnDestroy.Add(func() {
+		for i := range s.drawings {
+			s.drawings[i].ShaderData.Destroy()
+		}
+	})
+	return nil
+}
+
+func (s *Sprite) InitFromTexture(x, y, width, height matrix.Float, host *engine.Host, texture *rendering.Texture, color matrix.Color) {
 	s.baseInit(x, y, width, height, host)
 	s.drawings = klib.SliceSetLen(s.drawings, 1)
 	s.drawings[0], _ = s.buildDrawing(host, color, texture)
 	host.Drawings.AddDrawing(s.drawings[0])
 }
 
-func (s *Sprite) InitUVAnimation(x, y, width, height float32, host *engine.Host, texture *rendering.Texture, color matrix.Color, inUVAnimation []AnimatedUV) {
+func (s *Sprite) InitUVAnimation(x, y, width, height matrix.Float, host *engine.Host, texture *rendering.Texture, color matrix.Color, inUVAnimation []AnimatedUV) {
 	s.InitFromTexture(x, y, width, height, host, texture, color)
 	s.uvAnimation = inUVAnimation
 	s.updateId = host.Updater.AddUpdate(s.update)
 	s.frameCount = len(s.uvAnimation)
 }
 
-func (s *Sprite) InitFlipBook(x, y, width, height float32, host *engine.Host, textures []*rendering.Texture, inFPS float32) {
+func (s *Sprite) InitFlipBook(x, y, width, height matrix.Float, host *engine.Host, textures []*rendering.Texture, inFPS float32) {
 	s.baseInit(x, y, width, height, host)
 	s.drawings = klib.SliceSetLen(s.drawings, len(textures))
 	for i := range len(textures) {
@@ -126,7 +141,7 @@ func (s *Sprite) InitFlipBook(x, y, width, height float32, host *engine.Host, te
 	s.updateId = host.UILateUpdater.AddUpdate(s.update)
 }
 
-func (s *Sprite) InitSheet(x, y, width, height float32, host *engine.Host, textureKey, sheetDataKey string, inFPS float32, initialClip string) error {
+func (s *Sprite) InitSheet(x, y, width, height matrix.Float, host *engine.Host, textureKey, sheetDataKey string, inFPS float32, initialClip string) error {
 	data, err := host.AssetDatabase().Read(sheetDataKey)
 	if err != nil {
 		return err
@@ -155,11 +170,11 @@ func (s *Sprite) ContainsPoint(point matrix.Vec2) bool {
 	return s.Entity.Transform.ContainsPoint(point.AsVec3())
 }
 
-func (s *Sprite) SetSize(width, height float32) {
+func (s *Sprite) SetSize(width, height matrix.Float) {
 	s.Entity.Transform.SetScale(matrix.NewVec3(width, height, 1))
 }
 
-func (s *Sprite) Move(x, y float32) {
+func (s *Sprite) Move(x, y matrix.Float) {
 	if matrix.Approx(x, 0) && matrix.Approx(y, 0) {
 		return
 	}
@@ -171,7 +186,7 @@ func (s *Sprite) Move(x, y float32) {
 	s.Entity.Transform.SetPosition(matrix.NewVec3(p.X()+x, p.Y()+y, p.Z()))
 }
 
-func (s *Sprite) Move3D(x, y, z float32) {
+func (s *Sprite) Move3D(x, y, z matrix.Float) {
 	if matrix.Approx(x, 0) && matrix.Approx(y, 0) && matrix.Approx(z, 0) {
 		return
 	}
@@ -196,7 +211,7 @@ func (s *Sprite) FlipHorizontal() {
 	}
 }
 
-func (s *Sprite) SetPosition(x, y float32) {
+func (s *Sprite) SetPosition(x, y matrix.Float) {
 	p := s.Entity.Transform.Position()
 	if sPixelPositioning {
 		x = matrix.Round(x)
@@ -205,7 +220,7 @@ func (s *Sprite) SetPosition(x, y float32) {
 	s.Entity.Transform.SetPosition(matrix.NewVec3(x, y, p.Z()))
 }
 
-func (s *Sprite) SetPosition3D(x, y, z float32) {
+func (s *Sprite) SetPosition3D(x, y, z matrix.Float) {
 	if sPixelPositioning {
 		x = matrix.Round(x)
 		y = matrix.Round(y)
@@ -218,7 +233,7 @@ func (s *Sprite) SetPosition3D(x, y, z float32) {
 	}
 }
 
-func (s *Sprite) SetPositionZ(z float32) {
+func (s *Sprite) SetPositionZ(z matrix.Float) {
 	p := s.Entity.Transform.Position()
 	s.SetPosition3D(p.X(), p.Y(), z)
 }
@@ -235,10 +250,11 @@ func (s *Sprite) SetFrame(frame int) {
 
 func (s *Sprite) SetTexture(texture *rendering.Texture) {
 	if s.drawings[0].IsValid() {
-		s.recreateDrawing(0, s.drawings[0].Material.HasTransparentSuffix())
+		s.recreateDrawing(0)
 		s.drawings[0].Material = s.drawings[0].Material.SelectRoot().CreateInstance([]*rendering.Texture{texture})
 		host := s.host.Value()
 		debug.EnsureNotNil(host)
+		ConfigureSampling(s.ShaderData(0), host.AssetDatabase(), texture.Key)
 		host.Drawings.AddDrawing(s.drawings[0])
 	}
 }
@@ -253,6 +269,10 @@ func (s *Sprite) SetFlipBookAnimation(inFPS float32, textures []*rendering.Textu
 	debug.EnsureNotNil(host)
 	for i := range count {
 		s.drawings[i], _ = s.buildDrawing(host, matrix.ColorWhite(), textures[i])
+		if i > 0 {
+			s.drawings[i].ShaderData.Deactivate()
+		}
+		host.Drawings.AddDrawing(s.drawings[i])
 	}
 	s.frameCount = count
 	s.fps = inFPS
@@ -265,7 +285,9 @@ func (s *Sprite) SetColor(color matrix.Color) {
 	for i := range s.drawings {
 		s.drawings[i].ShaderData.(*shader_data_registry.ShaderDataUnlit).Color = color
 	}
-	s.setBlendingInternal(s.enforcedBlended || color.A() < 1)
+	if s.renderMode == "" {
+		s.setRenderMode("", color.A() < 1)
+	}
 }
 
 func (s *Sprite) SetSheetClip(name string) bool {
@@ -296,13 +318,17 @@ func (s *Sprite) Deactivate() {
 }
 
 func (s *Sprite) SetBlended() {
-	s.enforcedBlended = true
-	s.setBlendingInternal(true)
+	s.SetRenderMode(Transparent)
 }
 
 func (s *Sprite) SetUnBlended() {
-	s.enforcedBlended = false
-	s.setBlendingInternal(false)
+	s.setRenderMode("", false)
+}
+
+// SetRenderMode pins coverage across tint, texture and animation changes.
+// SetUnBlended restores the legacy alpha-dependent SetColor behavior.
+func (s *Sprite) SetRenderMode(mode RenderMode) {
+	s.setRenderMode(mode, false)
 }
 
 func (s *Sprite) SwapMaterial(mat *rendering.Material) {
@@ -310,16 +336,16 @@ func (s *Sprite) SwapMaterial(mat *rendering.Material) {
 	debug.EnsureNotNil(host)
 	for i := range s.drawings {
 		s.drawings[i].Material = mat
-		s.recreateDrawing(i, mat.HasTransparentSuffix())
+		s.recreateDrawing(i)
 		host.Drawings.AddDrawing(s.drawings[i])
 	}
 }
 
-func (s *Sprite) PlayAnimation()                             { s.paused = false }
-func (s *Sprite) StopAnimation()                             { s.paused = true }
-func (s *Sprite) SetFrameRate(inFPS float32)                 { s.fps = inFPS }
-func SetDefaultTextureFilter(filter rendering.TextureFilter) { sFilter = filter }
-func SetPixelPositioning(pixelPositioning bool)              { sPixelPositioning = pixelPositioning }
+func (s *Sprite) PlayAnimation()                     { s.paused = false }
+func (s *Sprite) StopAnimation()                     { s.paused = true }
+func (s *Sprite) SetFrameRate(inFPS float32)         { s.fps = inFPS }
+func SetDefaultTextureFilter(filter textures.Filter) { sFilter = filter }
+func SetPixelPositioning(pixelPositioning bool)      { sPixelPositioning = pixelPositioning }
 
 func (s *Sprite) SetUVs(drawing int, inUVs matrix.Vec4) {
 	s.ShaderData(drawing).UVs = inUVs
@@ -333,24 +359,12 @@ func (s *Sprite) isFlipBook() bool    { return len(s.drawings) > 1 }
 func (s *Sprite) isSpriteSheet() bool { return len(s.spriteSheet.Clips) > 0 }
 func (s *Sprite) isUVAnimated() bool  { return len(s.uvAnimation) > 0 }
 
-func (s *Sprite) recreateDrawing(drawingIndex int, blended bool) {
+func (s *Sprite) recreateDrawing(drawingIndex int) {
 	d := &s.drawings[drawingIndex]
 	sd := s.ShaderData(drawingIndex)
 	proxy := *sd
 	sd.Destroy()
-	sd = &shader_data_registry.ShaderDataUnlit{}
-	*sd = proxy
-	d.ShaderData = sd
-	if d.Material.HasTransparentSuffix() != blended {
-		host := s.host.Value()
-		debug.EnsureNotNil(host)
-		mat, err := host.MaterialCache().Material(assets.MaterialDefinitionUnlitTransparent)
-		if err == nil {
-			d.Material = mat.CreateInstance(d.Material.Textures)
-		} else {
-			slog.Error("failed to convert sprite to transparent material", "error", err)
-		}
-	}
+	d.ShaderData = &proxy
 }
 
 func (s *Sprite) resetDelay() {
@@ -403,7 +417,7 @@ func (s *Sprite) update(deltaTime float64) {
 	}
 }
 
-func (s *Sprite) baseInit(x, y, width, height float32, host *engine.Host) {
+func (s *Sprite) baseInit(x, y, width, height matrix.Float, host *engine.Host) {
 	if sPixelPositioning {
 		x = matrix.Round(x)
 		y = matrix.Round(y)
@@ -419,10 +433,7 @@ func (s *Sprite) baseInit(x, y, width, height float32, host *engine.Host) {
 }
 
 func (s *Sprite) buildDrawing(host *engine.Host, color matrix.Color, texture *rendering.Texture) (rendering.Drawing, error) {
-	matDef := assets.MaterialDefinitionUnlit
-	if s.enforcedBlended || color.A() < 1 {
-		matDef = assets.MaterialDefinitionUnlitTransparent
-	}
+	matDef := s.renderMode.materialForTint(color.A() < 1)
 	mat, err := host.MaterialCache().Material(matDef)
 	if err != nil {
 		slog.Error("failed to create the sprite material", "material", matDef, "error", err)
@@ -430,8 +441,11 @@ func (s *Sprite) buildDrawing(host *engine.Host, color matrix.Color, texture *re
 	}
 	mat = mat.CreateInstance([]*rendering.Texture{texture})
 	mesh := rendering.NewMeshQuad(host.MeshCache())
-	sd := shader_data_registry.Create(mat.Shader.ShaderDataName()).(*shader_data_registry.ShaderDataUnlit)
+	sd := shader_data_registry.Create(mat.Shader.DrawInstanceDataName()).(*shader_data_registry.ShaderDataUnlit)
 	sd.Color = color
+	s.renderMode.Apply(sd)
+	ConfigureSampling(sd, host.AssetDatabase(), texture.Key)
+	sd.UVs = matrix.NewVec4(0, 0, 1, 1)
 	d := rendering.Drawing{
 		Material:   mat,
 		Mesh:       mesh,
@@ -442,13 +456,30 @@ func (s *Sprite) buildDrawing(host *engine.Host, color matrix.Color, texture *re
 	return d, err
 }
 
-func (s *Sprite) setBlendingInternal(blended bool) {
-	host := s.host.Value()
-	debug.EnsureNotNil(host)
+func (s *Sprite) setRenderMode(mode RenderMode, faded bool) {
+	key := mode.materialForTint(faded)
+	blended := key == assets.MaterialDefinitionUnlitTransparent
+	var mat *rendering.Material
 	for i := range s.drawings {
-		if s.drawings[i].Material.HasTransparentSuffix() != blended {
-			s.recreateDrawing(i, blended)
-			host.Drawings.AddDrawing(s.drawings[i])
+		d := &s.drawings[i]
+		if d.Material.IsTransparent() == blended {
+			mode.Apply(s.ShaderData(i))
+			continue
 		}
+		host := s.host.Value()
+		debug.EnsureNotNil(host)
+		if mat == nil {
+			var err error
+			mat, err = host.MaterialCache().Material(key)
+			if err != nil {
+				slog.Error("failed to change sprite material", "error", err)
+				return
+			}
+		}
+		s.recreateDrawing(i)
+		d.Material = mat.CreateInstance(d.Material.Textures)
+		mode.Apply(s.ShaderData(i))
+		host.Drawings.AddDrawing(*d)
 	}
+	s.renderMode = mode
 }

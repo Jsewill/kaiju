@@ -1,90 +1,205 @@
 /******************************************************************************/
 /* init.go                                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package vulkan
 
 import (
-	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"unsafe"
+
+	"kaijuengine.com/platform/dynlib"
 )
 
-// #include "vk_wrapper.h"
-import "C"
+type commandKind uint8
 
-// SetGetInstanceProcAddr sets the GetInstanceProcAddr function pointer used to load Vulkan symbols.
-// The function can be retrieved from GLFW using GetInstanceProcAddress or from SDL2 using
-// VulkanGetVkGetInstanceProcAddr. This function must be called before Init().
-func SetGetInstanceProcAddr(getProcAddr unsafe.Pointer) {
-	C.setProcAddr(getProcAddr)
+const (
+	global commandKind = iota
+	core
+	optional
+	rayQuery
+	rayCompaction
+	rayPipeline
+)
+
+type dispatch [commandCount]uintptr
+
+func (d *dispatch) required(i int) uintptr {
+	if d == nil || d[i] == 0 {
+		panic("vulkan: " + commands[i].name + " unavailable")
+	}
+	return d[i]
 }
 
-// SetDefaultGetInstanceProcAddr looks for the Vulkan library in the system-specific default
-// location and returns an error if it cannot be located. This function functions the same way as
-// SetGetInstanceProcAddr but without relying on a separate windowing library to load Vulkan.
+type resolver func(Instance, string) uintptr
+
+var (
+	loaderMu       sync.Mutex
+	resolve        resolver
+	defaultAddress uintptr
+	globals        atomic.Pointer[dispatch]
+	bindings       sync.Map // dispatchable handle -> binding
+)
+
+type binding struct {
+	table  *dispatch
+	device Device
+	pool   CommandPool
+}
+
+func bind(handle any, table *dispatch, device Device, pool CommandPool) {
+	bindings.Store(handle, binding{table, device, pool})
+}
+
+// Before Init, result-returning commands report an unavailable function
+// just as they do when a driver lacks an extension.
+var unavailable dispatch
+
+func globalDispatch() *dispatch {
+	if table := globals.Load(); table != nil {
+		return table
+	}
+	return &unavailable
+}
+
+func dispatchFor(handle any) *dispatch {
+	if b, ok := bindings.Load(handle); ok {
+		return b.(binding).table
+	}
+	return globalDispatch()
+}
+
+// Destroying a pool implicitly frees all command buffers allocated from it.
+// A device similarly owns its queues. Never invalidate another window's table.
+func release(table *dispatch, device Device, pool CommandPool) {
+	bindings.Range(func(k, v any) bool {
+		b := v.(binding)
+		if b.table == table && (device == nil || b.device == device) && (pool == nil || b.pool == pool) {
+			bindings.Delete(k)
+		}
+		return true
+	})
+}
+
+func setAddress(addr uintptr) {
+	globals.Store(nil)
+	resolve = nil
+	if addr != 0 {
+		resolve = func(instance Instance, name string) uintptr {
+			return dynlib.Call2(addr, uintptr(instance), uintptr(unsafe.Pointer(stringPtr(&name))))
+		}
+	}
+}
+
+// SetGetInstanceProcAddr supplies the loader before Init. Passing nil clears it.
+func SetGetInstanceProcAddr(addr unsafe.Pointer) {
+	loaderMu.Lock()
+	defer loaderMu.Unlock()
+	setAddress(uintptr(addr))
+}
+
+func setDefault() error {
+	if defaultAddress == 0 {
+		l, err := openLoader()
+		if err != nil {
+			return fmt.Errorf("vulkan: %w", err)
+		}
+		addr, err := l.Lookup("vkGetInstanceProcAddr")
+		if err != nil {
+			l.Close()
+			return fmt.Errorf("vulkan: %w", err)
+		}
+		// All procedure addresses remain valid for the lifetime of the process.
+		defaultAddress = addr
+	}
+	setAddress(defaultAddress)
+	return nil
+}
+
 func SetDefaultGetInstanceProcAddr() error {
-	C.setDefaultProcAddr()
-	if C.isProcAddrSet() == 0 {
-		return errors.New("vulkan: error loading default getProcAddr")
-	}
-	return nil
+	loaderMu.Lock()
+	defer loaderMu.Unlock()
+	return setDefault()
 }
 
-// Init checks for Vulkan support on the platform and obtains PFNs for global Vulkan API functions.
-// Either SetGetInstanceProcAddr or SetDefaultGetInstanceProcAddr must have been called prior to
-// calling Init.
+// Init loads just the global commands. No loader is needed to import rendering.
 func Init() error {
-	if C.isProcAddrSet() == 0 {
-		return errors.New("vulkan: GetInstanceProcAddr is not set")
+	loaderMu.Lock()
+	defer loaderMu.Unlock()
+	if globals.Load() != nil {
+		return nil
 	}
-	ret := C.vkInit()
-	if ret < 0 {
-		return errors.New("vkInit failed")
+	if resolve == nil {
+		if err := setDefault(); err != nil {
+			return err
+		}
 	}
+	var table dispatch
+	for i, cmd := range commands {
+		if cmd.kind != global {
+			continue
+		}
+		table[i] = resolve(nil, cmd.name)
+		if table[i] == 0 {
+			return fmt.Errorf("vulkan: missing global command %s", cmd.name)
+		}
+	}
+	for _, i := range []int{vkActivateMoltenVKLicenseMVK, vkActivateMoltenVKLicensesMVK} {
+		table[i] = resolve(nil, commands[i].name)
+	}
+	globals.Store(&table)
 	return nil
 }
 
-// InitInstance obtains instance PFNs for Vulkan API functions, this is necessary on
-// OS X using MoltenVK, but for the other platforms it's an option.
+// InitInstance resolves a separate immutable table for each instance. Global
+// commands must be retained from the null-instance pass on some loaders.
 func InitInstance(instance Instance) error {
-	if C.isProcAddrSet() == 0 {
-		return errors.New("vulkan: GetInstanceProcAddr is not set")
+	return InitInstanceWithRayQueries(instance, false)
+}
+
+// InitInstanceWithRayQueries looks up additional optional entry points only
+// for instances created with ray queries requested.
+func InitInstanceWithRayQueries(instance Instance, requested bool) error {
+	return InitInstanceWithRayTracing(instance, requested, false)
+}
+
+// InitInstanceWithRayTracing keeps optional pipeline entry points out of
+// both the raster and the query-only dispatch tables.
+func InitInstanceWithRayTracing(instance Instance, requested, pipeline bool) error {
+	loaderMu.Lock()
+	defer loaderMu.Unlock()
+	base := globals.Load()
+	if base == nil || instance == nil {
+		return fmt.Errorf("vulkan: Init and a valid instance are required")
 	}
-	ret := C.vkInitInstance((C.VkInstance)(instance))
-	if ret < 0 {
-		return errors.New("vkInitInstance failed")
+	if _, ok := bindings.Load(instance); ok {
+		return nil
 	}
+	table := *base
+	for i, cmd := range commands {
+		if cmd.kind == global || (!requested && (cmd.kind == rayQuery || cmd.kind == rayCompaction)) ||
+			(cmd.kind == rayPipeline && !(requested && pipeline)) {
+			continue
+		}
+		table[i] = resolve(instance, cmd.name)
+		if table[i] == 0 && cmd.kind == core {
+			return fmt.Errorf("vulkan: missing instance command %s", cmd.name)
+		}
+	}
+	bind(instance, &table, nil, nil)
 	return nil
+}
+
+// An initialization failure may leave no published dispatch table.
+func destroyProc(instance Instance) uintptr {
+	loaderMu.Lock()
+	defer loaderMu.Unlock()
+	if resolve == nil {
+		return 0
+	}
+	return resolve(instance, "vkDestroyInstance")
 }

@@ -1,55 +1,27 @@
 /******************************************************************************/
 /* standard_camera.go                                                         */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package cameras
 
 import (
-	"kaijuengine.com/engine/collision"
-	"kaijuengine.com/matrix"
-	"kaijuengine.com/platform/profiler/tracing"
 	"math"
 	"slices"
+
+	"kaijuengine.com/engine/geometry"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/profiler/tracing"
 )
 
 type StandardCamera struct {
+	pixels           PixelLayout
 	view             matrix.Mat4
 	iView            matrix.Mat4
 	projection       matrix.Mat4
 	iProjection      matrix.Mat4
-	frustum          collision.Frustum
+	frustum          geometry.Frustum
 	position         matrix.Vec3
 	lookAt           matrix.Vec3
 	up               matrix.Vec3
@@ -66,9 +38,16 @@ type StandardCamera struct {
 	sizeIsViewSize   bool
 	frameDirty       bool
 	csmNumCascades   uint8
-	csmSplits        []matrix.Float
+	shadowDistance   float32
+	csmSplits        []float32
 	csmDirty         bool
 	csmProjections   []matrix.Mat4
+}
+
+// NewDefaultCamera is the initial game view before Stage or game code installs
+// a camera. Editor previews use their own instance at the requested resolution.
+func NewDefaultCamera(width, height float32) *StandardCamera {
+	return NewStandardCamera(width, height, width, height, matrix.Vec3Backward())
 }
 
 // NewStandardCamera creates a new perspective camera using the width/height
@@ -95,15 +74,12 @@ func NewStandardCameraOrthographic(width, height, viewWidth, viewHeight float32,
 
 // Frustum will return the camera's view frustum which is updated any time the
 // view or project of the camera changes.
-func (c *StandardCamera) Frustum() collision.Frustum { return c.frustum }
-func (c *StandardCamera) IsDirty() bool              { return c.frameDirty }
-func (c *StandardCamera) NewFrame()                  { c.frameDirty = false }
+func (c *StandardCamera) Frustum() geometry.Frustum { return c.frustum }
+func (c *StandardCamera) IsDirty() bool             { return c.frameDirty }
+func (c *StandardCamera) NewFrame()                 { c.frameDirty = false }
 
 func (c *StandardCamera) LightFrustumCSMProjections() []matrix.Mat4 {
 	defer tracing.NewRegion("StandardCamera.LightFrustums").End()
-	if c.csmNumCascades == 0 {
-		return []matrix.Mat4{c.projection}
-	}
 	c.updateCSM()
 	return c.csmProjections
 }
@@ -186,14 +162,11 @@ func (c *StandardCamera) SetProperties(fov, nearPlane, farPlane, width, height f
 	c.callUpdateProjection()
 }
 
-// Forward returns the forward vector of the camera.
-func (c *StandardCamera) Forward() matrix.Vec3 {
-	return matrix.Vec3{
-		-c.iView[matrix.Mat4x0y2],
-		-c.iView[matrix.Mat4x1y2],
-		-c.iView[matrix.Mat4x2y2],
-	}
-}
+// Deprecated: Use ViewForward.
+func (c *StandardCamera) Forward() matrix.Vec3 { return c.ViewForward() }
+
+// ViewForward returns the world direction through the lens (local -Z).
+func (c *StandardCamera) ViewForward() matrix.Vec3 { return c.iView.ViewForward() }
 
 // Right returns the right vector of the camera.
 func (c *StandardCamera) Right() matrix.Vec3 {
@@ -234,7 +207,7 @@ func (c *StandardCamera) SetLookAtWithUp(point, up matrix.Vec3) {
 // at separately.
 func (c *StandardCamera) SetPositionAndLookAt(position, lookAt matrix.Vec3) {
 	defer tracing.NewRegion("StandardCamera.SetPositionAndLookAt").End()
-	if matrix.Approx(position.Z(), lookAt.Z()) {
+	if matrix.Vec3Approx(position, lookAt) {
 		position[matrix.Vz] += 0.0001
 	}
 	c.position = position
@@ -242,9 +215,19 @@ func (c *StandardCamera) SetPositionAndLookAt(position, lookAt matrix.Vec3) {
 	c.callUpdateView()
 }
 
+// SetPositionAndLookAtWithUp sets the position, look at position, and up vector
+// with a single view update.
+func (c *StandardCamera) SetPositionAndLookAtWithUp(position, lookAt, up matrix.Vec3) {
+	defer tracing.NewRegion("StandardCamera.SetPositionAndLookAtWithUp").End()
+	c.position = position
+	c.lookAt = lookAt
+	c.up = up
+	c.callUpdateView()
+}
+
 // RayCast will project a ray from the camera's position given a screen position
 // using the camera's view and projection matrices.
-func (c *StandardCamera) RayCast(cursorPosition matrix.Vec2) collision.Ray {
+func (c *StandardCamera) RayCast(cursorPosition matrix.Vec2) geometry.Ray {
 	defer tracing.NewRegion("StandardCamera.RayCast").End()
 	return c.internalRayCast(cursorPosition, c.position)
 }
@@ -310,29 +293,35 @@ func (c *StandardCamera) Viewport() matrix.Vec4 {
 	return matrix.NewVec4(0, 0, c.viewWidth, c.viewHeight)
 }
 
-func (c *StandardCamera) NumCSMCascades() uint8 { return max(1, c.csmNumCascades) }
+func (c *StandardCamera) NumCSMCascades() uint8 {
+	if c.isOrthographic {
+		return 1
+	}
+	return max(1, c.csmNumCascades)
+}
 
 func (c *StandardCamera) CSMCascadeDistances() [4]float32 {
 	out := [4]float32{}
-	if len(c.csmSplits) < int(c.csmNumCascades) {
-		c.csmDirty = true
-		c.updateCSM()
-	}
+	c.updateCSM()
 	for i := range out {
-		out[i] = c.farPlane
-	}
-	if c.csmNumCascades > 0 {
-		for i := range min(int(c.NumCSMCascades()), len(out)) {
-			out[i] = c.csmSplits[i+1]
-		}
+		out[i] = c.csmSplits[min(i+1, len(c.csmSplits)-1)]
 	}
 	return out
 }
 
+// SetShadowDistance limits directional shadow coverage in camera space without
+// clipping distant geometry. A nonpositive distance follows the far plane.
+func (c *StandardCamera) SetShadowDistance(distance float32) {
+	if c.shadowDistance != distance {
+		c.shadowDistance = distance
+		c.markChanged()
+	}
+}
+
 func (c *StandardCamera) SetNumCSMCascades(n uint8) {
 	defer tracing.NewRegion("StandardCamera.SetNumCSMCascades").End()
-	c.csmNumCascades = n
-	c.csmDirty = true
+	c.csmNumCascades = min(n, 3)
+	c.markChanged()
 }
 
 func (c *StandardCamera) initializeValues(position matrix.Vec3) {
@@ -344,7 +333,7 @@ func (c *StandardCamera) initializeValues(position matrix.Vec3) {
 	c.view = matrix.Mat4Identity()
 	c.projection = matrix.Mat4Identity()
 	c.up = matrix.Vec3Up()
-	c.lookAt = position.Add(matrix.Vec3Forward())
+	c.lookAt = position.Add(matrix.Vec3ViewForward())
 	c.csmNumCascades = 3 // 0 means single frustum (no CSM)
 	c.csmDirty = true
 }
@@ -369,12 +358,7 @@ func (c *StandardCamera) setProjection(width, height float32) {
 
 func (c *StandardCamera) internalUpdateProjection() {
 	defer tracing.NewRegion("StandardCamera.internalUpdateProjection").End()
-	if !c.isOrthographic {
-		c.projection.Perspective(matrix.Deg2Rad(c.fieldOfView),
-			c.width/c.height, c.nearPlane, c.farPlane)
-	} else {
-		c.projection.Orthographic(-c.width*0.5, c.width*0.5, -c.height*0.5, c.height*0.5, c.nearPlane, c.farPlane)
-	}
+	c.projection = c.createProjection(c.nearPlane, c.farPlane)
 	c.iProjection = c.projection
 	c.iProjection.Inverse()
 	c.updateFrustum()
@@ -385,9 +369,10 @@ func (c *StandardCamera) createProjection(near, far float32) matrix.Mat4 {
 	proj := matrix.Mat4Identity()
 	if !c.isOrthographic {
 		proj.Perspective(matrix.Deg2Rad(c.fieldOfView),
-			c.width/c.height, near, far)
+			matrix.Float(c.width)/matrix.Float(c.height), matrix.Float(near), matrix.Float(far))
 	} else {
-		proj.Orthographic(-c.width*0.5, c.width*0.5, -c.height*0.5, c.height*0.5, near, far)
+		w, h := matrix.Float(c.width)*0.5, matrix.Float(c.height)*0.5
+		proj.Orthographic(-w, w, -h, h, matrix.Float(near), matrix.Float(far))
 	}
 	return proj
 }
@@ -406,68 +391,52 @@ func (c *StandardCamera) updateFrustum() {
 	c.frustum.ExtractPlanes(vp)
 }
 
-func (c *StandardCamera) internalRayCast(cursorPosition matrix.Vec2, pos matrix.Vec3) collision.Ray {
+func (c *StandardCamera) internalRayCast(cursorPosition matrix.Vec2, pos matrix.Vec3) geometry.Ray {
 	defer tracing.NewRegion("StandardCamera.internalRayCast").End()
-	x := (2.0*cursorPosition.X())/c.viewWidth - 1.0
-	y := 1.0 - (2.0*cursorPosition.Y())/c.viewHeight
-	var origin, direction matrix.Vec3
-	if !c.isOrthographic {
-		origin = pos
-		// Normalized Device Coordinates
-		rayNds := matrix.Vec3{x, y, 1}
-		rayClip := matrix.Vec4{rayNds.X(), rayNds.Y(), -1, 1}
-		rayEye := matrix.Vec4MultiplyMat4(rayClip, c.iProjection)
-		rayEye = matrix.Vec4{rayEye.X(), rayEye.Y(), -1, 0}
-		// Normalize up/down/left/right
-		res := matrix.Vec4MultiplyMat4(rayEye, c.view)
-		direction = matrix.Vec3{res.X(), res.Y(), res.Z()}
-		direction.Normalize()
-	} else {
-		up := c.Up()
-		forward := c.Forward()
-		worldX := x * c.width / 2.0
-		worldY := y * c.height / 2.0
-		right := c.Right()
-		origin = c.position.Add(right.Scale(worldX)).Add(up.Scale(worldY))
-		direction = forward
-	}
-	return collision.Ray{Origin: origin, Direction: direction}
+	return cameraRay(c, cursorPosition, pos, c.pixels)
 }
 
 func (c *StandardCamera) callUpdateView() {
 	c.updateView()
+	c.markChanged()
+}
+
+func (c *StandardCamera) markChanged() {
 	c.frameDirty = true
 	c.csmDirty = true
 }
 
 func (c *StandardCamera) callUpdateProjection() {
 	c.updateProjection()
-	c.frameDirty = true
-	c.csmDirty = true
+	c.markChanged()
 }
 
 func (c *StandardCamera) updateCSM() {
 	defer tracing.NewRegion("StandardCamera.updateCSM").End()
-	if !c.csmDirty {
+	if !c.csmDirty && len(c.csmProjections) > 0 {
 		return
 	}
-	num := int(c.csmNumCascades)
-	if num == 0 {
-		num = 1
+	num := int(c.NumCSMCascades())
+	c.csmSplits = slices.Grow(c.csmSplits[:0], num+1)
+	c.csmProjections = slices.Grow(c.csmProjections[:0], num)
+	far := c.farPlane
+	if c.shadowDistance > max(0, c.nearPlane) {
+		far = min(far, c.shadowDistance)
 	}
-	c.csmSplits = c.csmSplits[:0]
-	c.csmSplits = slices.Grow(c.csmSplits, int(c.csmNumCascades))
-	if num <= 1 || c.isOrthographic {
-		c.csmNumCascades = 1
-		c.csmSplits = append(c.csmSplits, c.nearPlane, c.farPlane)
+	if num == 1 {
+		c.csmSplits = append(c.csmSplits, c.nearPlane, far)
+		projection := c.projection
+		if far != c.farPlane {
+			projection = c.createProjection(c.nearPlane, far)
+		}
+		c.csmProjections = append(c.csmProjections, projection)
 		c.csmDirty = false
 		return
 	}
-	c.csmSplits = slices.Grow(c.csmSplits, num+1)
 	c.csmSplits = append(c.csmSplits, c.nearPlane)
 	const lambda float32 = 0.5
 	near64 := float64(c.nearPlane)
-	far64 := float64(c.farPlane)
+	far64 := float64(far)
 	range64 := far64 - near64
 	for i := 1; i < num; i++ {
 		p := float64(i) / float64(num)
@@ -476,10 +445,7 @@ func (c *StandardCamera) updateCSM() {
 		split64 := lambda*float32(logSplit) + (1-lambda)*float32(uniSplit)
 		c.csmSplits = append(c.csmSplits, float32(split64))
 	}
-	for range int(c.csmNumCascades+1) - len(c.csmSplits) {
-		c.csmSplits = append(c.csmSplits, c.farPlane)
-	}
-	c.csmProjections = c.csmProjections[:0]
+	c.csmSplits = append(c.csmSplits, far)
 	for i := range len(c.csmSplits) - 1 {
 		c.csmProjections = append(c.csmProjections, c.createProjection(c.csmSplits[i], c.csmSplits[i+1]))
 	}

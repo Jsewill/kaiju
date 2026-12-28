@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* project_references.go                                                      */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package project
@@ -39,16 +9,20 @@ package project
 import (
 	"bytes"
 	"encoding/json"
-	"io"
+	"errors"
 	"io/fs"
-	"kaijuengine.com/editor/project/project_database/content_database"
-	"kaijuengine.com/editor/project/project_file_system"
-	"kaijuengine.com/engine/stages"
-	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
+
+	"kaijuengine.com/editor/project/project_database/content_database"
+	"kaijuengine.com/editor/project/project_file_system"
+	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/component_schema"
+	"kaijuengine.com/engine/motion/motiondoc"
+	"kaijuengine.com/engine/stages"
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/loaders/kaiju_mesh"
 )
 
 type ContentReference struct {
@@ -73,12 +47,9 @@ func (p *Project) FindReferencesWithCallback(id string, onFound func(ref Content
 	funcs := []func(id string, onFound func(ref ContentReference)) error{
 		p.findReferencesStages,
 		p.findReferencesTemplates,
-		p.findReferencesMaterial,
-		p.findReferencesShader,
-		p.findReferencesTableOfContents,
-		p.findReferencesHtml,
-		p.findReferencesCss,
+		p.findContentReferences,
 		p.findReferencesCode,
+		p.findReferencesSettings,
 	}
 	for i := range funcs {
 		if err = funcs[i](id, onFound); err != nil {
@@ -90,7 +61,7 @@ func (p *Project) FindReferencesWithCallback(id string, onFound func(ref Content
 
 func (p *Project) findReferencesStages(id string, onFound func(ref ContentReference)) error {
 	defer tracing.NewRegion("Project.findReferencesStages").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentStageFolder,
+	return p.findReferencesByType(id, "Stage",
 		func(name string, src []byte) (ContentReference, error) {
 			ref := ContentReference{
 				Id:     name,
@@ -108,13 +79,16 @@ func (p *Project) findReferencesStages(id string, onFound func(ref ContentRefere
 					ref.SubReference = append(ref.SubReference, subs...)
 				}
 			}
+			if len(ref.SubReference) == 0 {
+				return ContentReference{}, nil
+			}
 			return ref, nil
 		}, onFound)
 }
 
 func (p *Project) findReferencesTemplates(id string, onFound func(ref ContentReference)) error {
 	defer tracing.NewRegion("Project.findReferencesTemplates").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentTemplateFolder,
+	return p.findReferencesByType(id, "Template",
 		func(name string, src []byte) (ContentReference, error) {
 			ref := ContentReference{
 				Id:     name,
@@ -125,142 +99,130 @@ func (p *Project) findReferencesTemplates(id string, onFound func(ref ContentRef
 				return ref, err
 			}
 			ref.SubReference = p.findEntityRefs(&desc, id)
+			if len(ref.SubReference) == 0 {
+				return ContentReference{}, nil
+			}
 			return ref, nil
 		}, onFound)
 }
 
-func (p *Project) findReferencesMaterial(id string, onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findReferencesMaterial").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentMaterialFolder,
-		func(name string, src []byte) (ContentReference, error) {
-			return ContentReference{
-				Id:     name,
-				Source: content_database.Material{}.TypeName(),
-			}, nil
-		}, onFound)
-}
-
-func (p *Project) findReferencesShader(id string, onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findReferencesShader").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentShaderFolder,
-		func(name string, src []byte) (ContentReference, error) {
-			return ContentReference{
-				Id:     name,
-				Source: content_database.Shader{}.TypeName(),
-			}, nil
-		}, onFound)
-}
-
-func (p *Project) findReferencesTableOfContents(id string, onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findReferencesTableOfContents").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentTableOfContentsFolder,
-		func(name string, src []byte) (ContentReference, error) {
-			return ContentReference{
-				Id:     name,
-				Source: content_database.TableOfContents{}.TypeName(),
-			}, nil
-		}, onFound)
-}
-
-func (p *Project) findReferencesHtml(id string, onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findReferencesHtml").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentHtmlFolder,
-		func(name string, src []byte) (ContentReference, error) {
-			return ContentReference{
-				Id:     name,
-				Source: content_database.Html{}.TypeName(),
-			}, nil
-		}, onFound)
-}
-
-func (p *Project) findReferencesCss(id string, onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findReferencesCss").End()
-	return p.findRefsOnFolderAndDo(id, project_file_system.ContentCssFolder,
-		func(name string, src []byte) (ContentReference, error) {
-			return ContentReference{
-				Id:     name,
-				Source: content_database.Css{}.TypeName(),
-			}, nil
-		}, onFound)
-}
-
-func (p *Project) findReferencesCode(id string, onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findReferencesCode").End()
-	paths := []string{
-		p.fileSystem.FullPath(project_file_system.KaijuSrcFolder),
-		p.fileSystem.FullPath(project_file_system.ProjectCodeFolder),
-	}
-	var wErr error
-	buffer := bytes.NewBuffer([]byte{})
-	for i := range paths {
-		wErr = filepath.Walk(paths[i], func(path string, info fs.FileInfo, err error) error {
-			if info.IsDir() {
-				return err
+func (p *Project) findContentReferences(id string, onFound func(ContentReference)) error {
+	target, _ := p.cacheDatabase.Read(id)
+	for _, cc := range p.cacheDatabase.List() {
+		if cc.Id() == id || cc.Missing {
+			continue
+		}
+		switch cc.Config.Type {
+		case "Stage", "Template", "Texture", "SVG", "Font", "Sound", "Music", "Spv", "Animation":
+			continue
+		}
+		found := false
+		if cc.Config.Mesh != nil {
+			for _, sub := range cc.Config.Mesh.Submeshes {
+				if sub.Material == id {
+					found = true
+				}
 			}
-			f, err := os.Open(path)
+			for _, path := range cc.Dependencies {
+				if path == target.Path {
+					found = true
+				}
+			}
+			if target.Virtual && target.Config.LinkedId == cc.Id() {
+				found = true
+			}
+		} else {
+			data, err := p.fileSystem.ReadFile(cc.ContentPath())
 			if err != nil {
 				return err
 			}
-			defer f.Close()
-			buffer.Reset()
-			if _, err = io.Copy(buffer, f); err != nil {
-				return err
+			found = bytes.Contains(data, []byte(id))
+			if cc.Config.Type == "Motion" && (found || bytes.Contains(data, []byte(`\u`))) {
+				// Retain a conservative match for a broken document under repair.
+				if images, links, err := motiondoc.References(data); err == nil {
+					found = slices.Contains(images, id) || slices.Contains(links, id)
+				}
 			}
-			if strings.Contains(buffer.String(), id) {
-				nml := p.fileSystem.NormalizePath(path)
-				onFound(ContentReference{
-					Id:     nml,
-					Name:   filepath.Base(nml),
-					Source: nml,
-				})
-			}
-			return err
-		})
-		if wErr != nil {
-			return wErr
+		}
+		if found {
+			onFound(ContentReference{Id: cc.Id(), Name: cc.Config.Name, Source: cc.Config.Type})
 		}
 	}
 	return nil
 }
 
-func (p *Project) findRefsOnFolderAndDo(id, folder string, do func(name string, src []byte) (ContentReference, error), onFound func(ref ContentReference)) error {
-	defer tracing.NewRegion("Project.findRefsOnFolderAndDo").End()
-	dir := filepath.Join(project_file_system.ContentFolder, folder)
-	entries, err := p.fileSystem.ReadDir(dir)
-	if err != nil {
-		slog.Error("failed to read the target content", "error", err)
-		return err
-	}
-	buffer := bytes.NewBuffer([]byte{})
-	for i := range entries {
-		if entries[i].Name()[0] == '.' {
-			continue
-		}
-		entryName := entries[i].Name()
-		if entryName == id {
-			continue
-		}
-		name := filepath.Join(dir, entryName)
-		f, err := p.fileSystem.Open(name)
-		if err != nil {
-			slog.Error("failed to open the target content file", "file", name, "error", err)
-			return err
-		}
-		defer f.Close()
-		buffer.Reset()
-		if _, err := io.Copy(buffer, f); err != nil {
-			slog.Error("failed to read the target content file", "file", name, "error", err)
-			return err
-		}
-		data := buffer.Bytes()
-		if strings.Contains(string(data), id) {
-			r, err := do(entryName, data)
+func (p *Project) findReferencesCode(id string, onFound func(ref ContentReference)) error {
+	defer tracing.NewRegion("Project.findReferencesCode").End()
+	scan := func(root fs.FS, dir, prefix string) error {
+		return fs.WalkDir(root, dir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				if path == dir && errors.Is(err, fs.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if !entry.Type().IsRegular() {
+				return nil
+			}
+			data, err := fs.ReadFile(root, path)
 			if err != nil {
 				return err
 			}
-			if cc, err := p.cacheDatabase.Read(entryName); err == nil {
-				r.Name = cc.Config.Name
+			if bytes.Contains(data, []byte(id)) {
+				path = filepath.ToSlash(filepath.Join(prefix, path))
+				onFound(ContentReference{Id: path, Name: filepath.Base(path), Source: path})
 			}
+			return nil
+		})
+	}
+	if err := scan(p.fileSystem.FS(), project_file_system.ProjectCodeFolder, ""); err != nil {
+		return err
+	}
+	if !p.fileSystem.Exists(project_file_system.EngineConfigFile) {
+		return scan(p.fileSystem.FS(), project_file_system.KaijuSrcFolder, "")
+	}
+	root, err := p.fileSystem.EngineRoot()
+	if err != nil {
+		return err
+	}
+	engine, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer engine.Close()
+	return scan(engine.FS(), ".", project_file_system.KaijuSrcFolder)
+}
+
+func (p *Project) findReferencesSettings(id string, onFound func(ref ContentReference)) error {
+	if p.Settings.EntryPointStage == id || p.Settings.EditorSettings.LatestOpenStage == id {
+		onFound(ContentReference{
+			Id:     "ProjectSettings",
+			Name:   "ProjectSettings",
+			Source: "ProjectSettings",
+		})
+	}
+	return nil
+}
+
+func (p *Project) findReferencesByType(id, kind string, do func(name string, src []byte) (ContentReference, error), onFound func(ref ContentReference)) error {
+	defer tracing.NewRegion("Project.findReferencesByType").End()
+	for _, entry := range p.cacheDatabase.List() {
+		if entry.Config.Type != kind || entry.Id() == id || entry.Missing {
+			continue
+		}
+		data, err := p.fileSystem.ReadFile(entry.ContentPath())
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(data, []byte(id)) {
+			continue
+		}
+		r, err := do(entry.Id(), data)
+		if err != nil {
+			return err
+		}
+		if r.Id != "" {
+			r.Name = entry.Config.Name
 			onFound(r)
 		}
 	}
@@ -290,7 +252,7 @@ func (p *Project) findEntityRefs(e *stages.EntityDescription, id string) []Conte
 			})
 		}
 	}
-	if e.Mesh == id {
+	if e.Mesh == id || kaiju_mesh.ParseMeshRef(e.Mesh).Asset == id {
 		sub.SubReference = append(sub.SubReference, ContentReference{
 			Id:     id,
 			Name:   "<self>",
@@ -306,7 +268,10 @@ func (p *Project) findEntityRefs(e *stages.EntityDescription, id string) []Conte
 	}
 	for i := range e.DataBinding {
 		for k, v := range e.DataBinding[i].Fields {
-			if s, ok := v.(string); ok && s == id {
+			if s, ok := dataBindingReferenceString(v); !ok || s != id {
+				continue
+			}
+			if content, known := p.contentReferenceField(e.DataBinding[i].RegistraionKey, e.DataBinding[i].Version, k); content || !known {
 				sub.SubReference = append(sub.SubReference, ContentReference{
 					Id:     id,
 					Name:   k,
@@ -327,37 +292,25 @@ func (p *Project) findEntityRefs(e *stages.EntityDescription, id string) []Conte
 	return refs
 }
 
-func (p *Project) updateReferences(from, to string) error {
-	defer tracing.NewRegion("Project.updateReferences").End()
-	refs, err := p.FindReferences(from)
-	if err != nil {
-		return err
+// Missing bindings are possible references during search but must never be
+// rewritten. A malformed default doesn't change the field's reference kind.
+func (p *Project) contentReferenceField(key string, version int, fieldName string) (content, knownBinding bool) {
+	g, ok := p.EntityDataBinding(key)
+	if !ok {
+		return false, false
 	}
-	var fixRef func(ref *ContentReference) error
-	fixRef = func(ref *ContentReference) error {
-		cc, err := p.cacheDatabase.Read(ref.Id)
-		if err != nil {
-			return err
-		}
-		data, err := p.fileSystem.ReadFile(cc.ContentPath())
-		if err != nil {
-			return err
-		}
-		str := strings.ReplaceAll(string(data), from, to)
-		if err = p.fileSystem.WriteFile(cc.ContentPath(), []byte(str), os.ModePerm); err != nil {
-			return err
-		}
-		for i := range ref.SubReference {
-			if err := fixRef(&ref.SubReference[i]); err != nil {
-				return err
-			}
-		}
-		return nil
+	schema, _ := g.ComponentSchema()
+	field, known := schema.SavedField(version, fieldName)
+	return field.Kind == component_schema.Content, known
+}
+
+func dataBindingReferenceString(value any) (string, bool) {
+	switch v := value.(type) {
+	case string:
+		return v, true
+	case engine.EntityId:
+		return string(v), true
+	default:
+		return "", false
 	}
-	for i := range refs {
-		if err := fixRef(&refs[i]); err != nil {
-			return err
-		}
-	}
-	return nil
 }

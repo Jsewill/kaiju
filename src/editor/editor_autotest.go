@@ -1,99 +1,101 @@
 /******************************************************************************/
 /* editor_autotest.go                                                         */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/* Copyright (c) 2025-present Raphaël Côté.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
+/* + Copyright (c) 2025-present Raphaël Côté                                  */
 /******************************************************************************/
 
 package editor
 
 import (
+	"errors"
 	"fmt"
-	"kaijuengine.com/build"
-	"kaijuengine.com/engine"
 	"log/slog"
 	"os"
+
+	"kaijuengine.com/build"
+	"kaijuengine.com/editor/editor_stage_manager"
+	"kaijuengine.com/editor/editor_workspace/content_workspace"
+	"kaijuengine.com/editor/editor_workspace/stage_workspace"
+	"kaijuengine.com/engine"
 )
 
 type autoTestStep struct {
 	label string
 	call  func()
-	wait  int
 }
 
-// autoTestState tracks the state of the automated integration test
-type autoTestState struct {
-	frameCount    int
-	testStep      int
-	nextStepFrame int
-	entityCreated bool
-	steps         []autoTestStep
+type autoTestStartup struct {
+	build <-chan error
 }
 
-var autoTest autoTestState
+func autoTestEnabled() bool {
+	return build.Debug && engine.LaunchParams.AutoTest
+}
 
-// initAutoTest checks if auto-test mode is enabled and sets it up
-func (ed *Editor) initAutoTest() bool {
-	if build.Debug && engine.LaunchParams.AutoTest {
-		autoTest.steps = []autoTestStep{
-			{label: "Starting tests", call: func() {}, wait: 60},
-			{label: "Creating new entity", call: ed.CreateNewEntity, wait: 5},
-			{label: "Testing undo operation", call: ed.history.Undo, wait: 5},
-			{label: "Testing redo operation", call: ed.history.Redo, wait: 5},
-			{label: "Switching to content workspace", call: ed.ContentWorkspaceSelected, wait: 5},
-			{label: "Switching back to stage workspace", call: ed.StageWorkspaceSelected, wait: 5},
+func failAutoTestStartup(err error) {
+	slog.Error("AutoTest: Startup failed", "error", err)
+	os.Exit(1)
+}
+
+// Poll on the editor thread so rendering and startup callbacks keep running.
+// The test explicitly requests a debug build, including component discovery.
+func (s *autoTestStartup) ready(ed *Editor) (bool, error) {
+	for _, id := range []string{stage_workspace.ID, content_workspace.ID} {
+		if _, ok := ed.initializedWorkspaces[id]; !ok {
+			return false, fmt.Errorf("workspace %q did not initialize", id)
 		}
-		slog.Info("AutoTest mode enabled - will run automated integration tests")
-		return true
 	}
-	return false
+	if s.build != nil {
+		select {
+		case err := <-s.build:
+			if err != nil {
+				return false, fmt.Errorf("debug build failed: %w", err)
+			}
+			s.build = nil
+		default:
+			return false, nil
+		}
+	}
+	if err := ed.stageView.Manager().CheckStageReady(); err != nil {
+		if errors.Is(err, editor_stage_manager.ErrStageLoading) {
+			return false, nil
+		}
+		return false, err
+	}
+	return ed.blurred == 0, nil
 }
 
-// runAutoTest executes automated integration tests when --autotest flag is set
-func (ed *Editor) runAutoTest(deltaTime float64) {
-	autoTest.frameCount++
-	if autoTest.frameCount < autoTest.nextStepFrame {
-		return
+func (ed *Editor) autoTestUpdate(build <-chan error) func(float64) {
+	startup := autoTestStartup{build: build}
+	steps := []autoTestStep{
+		{"Starting tests", func() { ed.setWorkspaceState(stage_workspace.ID) }},
+		{"Creating new entity", ed.CreateNewEntity},
+		{"Testing undo operation", ed.history.Undo},
+		{"Testing redo operation", ed.history.Redo},
+		{"Switching to content workspace", func() { ed.WorkspaceSelected(content_workspace.ID) }},
+		{"Switching back to stage workspace", func() { ed.WorkspaceSelected(stage_workspace.ID) }},
 	}
-	t := autoTest.steps[autoTest.testStep]
-	slog.Info(fmt.Sprintf("AutoTest: Step %d - %s", autoTest.testStep, t.label))
-	t.call()
-	autoTest.nextStepFrame = t.wait
-	slog.Info(fmt.Sprintf("AutoTest: Step %d - Complete", autoTest.testStep))
-	autoTest.testStep++
-	if autoTest.testStep >= len(autoTest.steps) {
-		slog.Info("AutoTest: All tests completed successfully!")
-		slog.Info("AutoTest: Exiting with success code")
-		os.Exit(0)
+	slog.Info("AutoTest: Waiting for the project build and Stage")
+	step := 0
+	return func(float64) {
+		if step == 0 {
+			ready, err := startup.ready(ed)
+			if err != nil {
+				failAutoTestStartup(err)
+			}
+			if !ready {
+				return
+			}
+		}
+		t := steps[step]
+		slog.Info(fmt.Sprintf("AutoTest: Step %d - %s", step, t.label))
+		t.call()
+		slog.Info(fmt.Sprintf("AutoTest: Step %d - Complete", step))
+		step++
+		if step == len(steps) {
+			slog.Info("AutoTest: All tests completed successfully!")
+			os.Exit(0)
+		}
 	}
 }

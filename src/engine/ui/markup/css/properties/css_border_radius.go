@@ -1,74 +1,46 @@
 /******************************************************************************/
 /* css_border_radius.go                                                       */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
-	"errors"
+	"fmt"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/helpers"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
+	"kaijuengine.com/matrix"
 )
 
-func (p BorderRadius) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
-	b := [4]float32{}
-	if len(values) == 1 {
-		b[0] = helpers.NumFromLength(values[0].Str, host.Window)
-		b[1] = b[0]
-		b[2] = b[0]
-		b[3] = b[0]
-	} else if len(values) == 2 {
-		b[0] = helpers.NumFromLength(values[0].Str, host.Window)
-		b[1] = b[0]
-		b[2] = helpers.NumFromLength(values[1].Str, host.Window)
-		b[3] = b[2]
-	} else if len(values) == 3 {
-		b[0] = helpers.NumFromLength(values[0].Str, host.Window)
-		b[1] = helpers.NumFromLength(values[1].Str, host.Window)
-		b[2] = helpers.NumFromLength(values[2].Str, host.Window)
-		b[3] = b[1]
-	} else if len(values) == 4 {
-		for i := 0; i < 4; i++ {
-			b[i] = helpers.NumFromLength(values[i].Str, host.Window)
-		}
-	} else {
-		return errors.New("Invalid number of values for BorderRadius")
+func (p BorderRadius) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
+	return applyShorthand(p.Key(), panel, elm, values, host)
+}
+
+func applyCornerRadius(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host, corner ui.BoxCorner) error {
+	if len(values) < 1 || len(values) > 2 {
+		return fmt.Errorf("corner radius requires one or two lengths")
 	}
-	panel.SetBorderRadius(b[0], b[1], b[2], b[3])
+	ctx := cssLengthContext(elm, host, 0)
+	var pixels, fractions matrix.Vec2
+	for axis := range 2 {
+		v := values[min(axis, len(values)-1)]
+		if v.Num < 0 {
+			return fmt.Errorf("negative corner radius %s", v.CSS())
+		}
+		length, err := v.Length()
+		if err != nil {
+			return err
+		}
+		px, fraction, err := length.ResolveWithPercentage(ctx)
+		pixels[axis], fractions[axis] = matrix.Float(px), matrix.Float(fraction)
+		if err != nil {
+			return err
+		}
+	}
+	panel.SetCSSCornerRadius(corner, pixels, fractions)
 	return nil
 }

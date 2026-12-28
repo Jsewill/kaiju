@@ -1,52 +1,22 @@
 /******************************************************************************/
 /* turntable_camera.go                                                        */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package cameras
 
 import (
-	"kaijuengine.com/engine/collision"
+	"kaijuengine.com/engine/geometry"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
 )
 
 type TurntableCamera struct {
 	StandardCamera
-	pitch float32
-	yaw   float32
-	zoom  float32
+	pitch matrix.Float
+	yaw   matrix.Float
+	zoom  matrix.Float
 }
 
 // ToTurntable converts a standard camera to a turntable camera.
@@ -59,17 +29,21 @@ func ToTurntable(camera *StandardCamera) *TurntableCamera {
 	}
 	tc.updateView = tc.internalUpdateView
 	tc.updateProjection = tc.internalUpdateProjection
+	// The copied camera must not rewrite its source's projection cache.
+	tc.csmSplits = nil
+	tc.csmProjections = nil
+	tc.csmDirty = true
 	return tc
 }
 
 // Yaw returns the yaw of the camera.
-func (c *TurntableCamera) Yaw() float32 { return c.yaw }
+func (c *TurntableCamera) Yaw() matrix.Float { return c.yaw }
 
 // Pitch returns the pitch of the camera.
-func (c *TurntableCamera) Pitch() float32 { return c.pitch }
+func (c *TurntableCamera) Pitch() matrix.Float { return c.pitch }
 
 // Zoom returns the zoom of the camera.
-func (c *TurntableCamera) Zoom() float32 { return c.zoom }
+func (c *TurntableCamera) Zoom() matrix.Float { return c.zoom }
 
 // SetPosition sets the position of the camera.
 func (c *TurntableCamera) SetPosition(position matrix.Vec3) {
@@ -77,6 +51,21 @@ func (c *TurntableCamera) SetPosition(position matrix.Vec3) {
 	c.position = position
 	c.zoom = position.Z()
 	c.updateViewAndPosition()
+}
+
+// SetPositionAndLookAt fits the orbit to both world points. The embedded
+// StandardCamera setter alone would rebuild the view from stale orbit angles.
+func (c *TurntableCamera) SetPositionAndLookAt(position, lookAt matrix.Vec3) {
+	offset := position.Subtract(lookAt)
+	horizontal := matrix.Sqrt(offset.X()*offset.X() + offset.Z()*offset.Z())
+	if horizontal > matrix.FloatEpsilon {
+		c.yaw = matrix.Atan2(offset.X(), offset.Z())
+	}
+	c.pitch = matrix.Atan2(-offset.Y(), horizontal)
+	c.zoom = offset.Length()
+	c.lookAt = lookAt
+	c.position = position
+	c.callUpdateView()
 }
 
 // SetLookAt sets the look at position of the camera.
@@ -108,7 +97,7 @@ func (c *TurntableCamera) Pan(delta matrix.Vec3) {
 }
 
 // Dolly moves the camera closer/further from the look at point by the given delta.
-func (c *TurntableCamera) Dolly(delta float32) {
+func (c *TurntableCamera) Dolly(delta matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.Dolly").End()
 	zoom := c.zoom
 	diff := c.position.Subtract(c.lookAt)
@@ -118,6 +107,14 @@ func (c *TurntableCamera) Dolly(delta float32) {
 		zoom += 0.001
 	}
 	c.SetZoom(zoom)
+}
+
+// DollyTo scales the camera's distance from targetPoint by 1 + delta while
+// keeping the target at the same screen position.
+func (c *TurntableCamera) DollyTo(delta matrix.Float, targetPoint matrix.Vec3) {
+	defer tracing.NewRegion("TurntableCamera.DollyTo").End()
+	c.lookAt.AddAssign(c.lookAt.Subtract(targetPoint).Scale(delta))
+	c.SetZoom(c.zoom * (1 + delta))
 }
 
 // Orbit orbits the camera around the look at point by the given delta.
@@ -131,7 +128,7 @@ func (c *TurntableCamera) Orbit(delta matrix.Vec3) {
 	c.updateViewAndPosition()
 }
 
-func (c *TurntableCamera) FlyRotate(yawDelta, pitchDelta float32) {
+func (c *TurntableCamera) FlyRotate(yawDelta, pitchDelta matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.FlyRotate").End()
 	c.yaw += matrix.Deg2Rad(yawDelta)
 	c.pitch += matrix.Deg2Rad(pitchDelta)
@@ -159,24 +156,25 @@ func (c *TurntableCamera) FlyUpdateView() {
 	c.iView = c.view
 	c.iView.Inverse()
 	c.updateFrustum()
+	c.markChanged()
 }
 
 // SetYaw sets the yaw of the camera.
-func (c *TurntableCamera) SetYaw(yaw float32) {
+func (c *TurntableCamera) SetYaw(yaw matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.SetYaw").End()
 	c.setYaw(yaw)
 	c.updateViewAndPosition()
 }
 
 // SetPitch sets the pitch of the camera.
-func (c *TurntableCamera) SetPitch(pitch float32) {
+func (c *TurntableCamera) SetPitch(pitch matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.SetPitch").End()
 	c.setPitch(pitch)
 	c.updateViewAndPosition()
 }
 
 // SetZoom sets the zoom of the camera.
-func (c *TurntableCamera) SetZoom(zoom float32) {
+func (c *TurntableCamera) SetZoom(zoom matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.SetZoom").End()
 	c.setZoom(zoom)
 	c.updateViewAndPosition()
@@ -184,7 +182,7 @@ func (c *TurntableCamera) SetZoom(zoom float32) {
 
 // SetYawAndPitch sets the yaw and pitch of the camera. This helps skip
 // needless view matrix calculations by setting both before updating the view.
-func (c *TurntableCamera) SetYawAndPitch(yaw, pitch float32) {
+func (c *TurntableCamera) SetYawAndPitch(yaw, pitch matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.SetYawAndPitch").End()
 	c.setYaw(yaw)
 	c.setPitch(pitch)
@@ -193,7 +191,7 @@ func (c *TurntableCamera) SetYawAndPitch(yaw, pitch float32) {
 
 // SetYawPitchZoom sets the yaw, pitch, and zoom of the camera. This helps skip
 // needless view matrix calculations by setting all three before updating the view.
-func (c *TurntableCamera) SetYawPitchZoom(yaw, pitch, zoom float32) {
+func (c *TurntableCamera) SetYawPitchZoom(yaw, pitch, zoom matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.SetYawPitchZoom").End()
 	c.setYaw(yaw)
 	c.setPitch(pitch)
@@ -203,7 +201,7 @@ func (c *TurntableCamera) SetYawPitchZoom(yaw, pitch, zoom float32) {
 
 // RayCast will project a ray from the camera's position given a screen position
 // using the camera's view and projection matrices.
-func (c *TurntableCamera) RayCast(cursorPosition matrix.Vec2) collision.Ray {
+func (c *TurntableCamera) RayCast(cursorPosition matrix.Vec2) geometry.Ray {
 	defer tracing.NewRegion("TurntableCamera.RayCast").End()
 	return c.internalRayCast(cursorPosition, c.iView.ExtractPosition())
 }
@@ -216,11 +214,11 @@ func (c *TurntableCamera) internalUpdateView() {
 	tz := c.lookAt.Z()
 	rx := c.pitch
 	ry := c.yaw
-	rz := float32(0.0)
+	rz := matrix.Float(0.0)
 	di := c.zoom
-	a := rx * float32(0.5)
-	b := ry * float32(0.5)
-	cc := rz * float32(0.5)
+	a := rx * 0.5
+	b := ry * 0.5
+	cc := rz * 0.5
 	d := matrix.Cos(a)
 	e := matrix.Sin(a)
 	f := matrix.Cos(b)
@@ -282,7 +280,7 @@ func (c *TurntableCamera) updateViewAndPosition() {
 	c.position = c.iView.ExtractPosition()
 }
 
-func (c *TurntableCamera) setYaw(yaw float32) {
+func (c *TurntableCamera) setYaw(yaw matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.setYaw").End()
 	c.yaw = matrix.Deg2Rad(yaw)
 	direction := matrix.Vec3{
@@ -294,7 +292,7 @@ func (c *TurntableCamera) setYaw(yaw float32) {
 	c.lookAt = c.position.Add(direction)
 }
 
-func (c *TurntableCamera) setPitch(pitch float32) {
+func (c *TurntableCamera) setPitch(pitch matrix.Float) {
 	defer tracing.NewRegion("TurntableCamera.setPitch").End()
 	c.pitch = matrix.Deg2Rad(pitch)
 	direction := matrix.Vec3{
@@ -306,6 +304,6 @@ func (c *TurntableCamera) setPitch(pitch float32) {
 	c.lookAt = c.position.Add(direction)
 }
 
-func (c *TurntableCamera) setZoom(zoom float32) {
+func (c *TurntableCamera) setZoom(zoom matrix.Float) {
 	c.zoom = zoom
 }

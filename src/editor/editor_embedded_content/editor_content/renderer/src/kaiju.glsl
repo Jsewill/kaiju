@@ -3,8 +3,8 @@
 #define PI             3.14159265359
 #define CUBEMAP_SIDES  6
 
-#ifndef MAX_JOINTS
-	#define MAX_JOINTS 50
+#ifdef KAIJU_PAGED_VERTEX
+	#extension GL_EXT_control_flow_attributes : require
 #endif
 
 #ifndef NR_LIGHTS
@@ -43,8 +43,10 @@
 	#define FRAG_INOUT in
 #elif defined(VERTEX_SHADER)
 	#define FRAG_INOUT out
-#else
-	#error "FRAG_INOUT can only be used in vertex or fragment shaders"
+#elif defined(TESS_CONTROL_SHADER) || defined(TESS_EVALUATION_SHADER)
+	#define FRAG_INOUT out
+#elif !defined(KAIJU_GLOBALS_ONLY)
+	#error "FRAG_INOUT can only be used in vertex, fragment, or tessellation shaders"
 #endif
 
 #ifdef SAMPLER_COUNT
@@ -83,6 +85,11 @@ struct LightInfo {
 	float nearPlane;
 	float farPlane;
 	int type;
+	int shadowIndex;
+	float clusterRange;
+	// Name the std140 padding. MoltenVK 1.4.2 counts implicit padding twice
+	// and reads everything after the array from the wrong offset.
+	vec2 reserved;
 };
 
 // cameraPosition.w = [0=perspective, 1=orthographic]
@@ -96,9 +103,42 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 	float time;
 	vec2 screenSize;
 	int cascadeCount;
+	// This fills the std140 gap before the next vec4. Older shaders
+	// without this field read the same offsets for all other members.
+	uint shadowOrigins;
 	vec4 cascadePlaneDistances;
 	Light vertLights[MAX_LIGHTS];
 	LightInfo lightInfos[MAX_LIGHTS];
+	// Sky radiances and controls. Mirrors the tail of GlobalShaderData.
+	// Alpha components encode enabled, exposure multiplier, transmission
+	// and extinction per metre respectively. sceneSun.xyz points to the sun.
+	vec4 sceneSky;
+	vec4 sceneHorizon;
+	vec4 sceneGround;
+	vec4 sceneSun;
+	vec4 sceneSunRadiance;
+	vec4 sceneIndirect;
+	vec4 clusterParams;
+	uvec4 clusterMasks[8];
+ vec4 skyGrids[2];
+ vec4 skyParams;
+ vec4 skyTint;
+ #include "reflection_uniforms.glsl"
+ #include "atmosphere_uniforms.glsl"
+ vec4 postRuntime;
+ vec4 postGrade;
+ vec4 postTint;
+ vec4 postLens;
+ uvec4 postCube[54];
+#if defined(KAIJU_PIXEL_GRID) || defined(KAIJU_VIEWPORT_DISPLAY)
+ vec4 pixelRect;
+#endif
+#ifdef KAIJU_VIEWPORT_DISPLAY
+	vec4 viewportGrid;
+	vec4 viewportScale;
+	vec4 viewportColor;
+	vec4 viewportBackground;
+#endif
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -107,8 +147,10 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 
 #ifdef VERTEX_SHADER
 	#ifdef SKINNING
-		layout(set = 0, binding = 2) readonly buffer SkinnedSSBO {
-			mat4 jointTransforms[][MAX_JOINTS];
+		layout(set = 0, binding = 4) readonly buffer SkinnedSSBO {
+			// One (first column, joint count, 0, 0) per visible instance,
+			// then the packed world matrices as four columns each.
+			uvec4 skinData[];
 		};
 	#endif
 
@@ -121,7 +163,21 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 	layout (location = 6) in vec4 JointWeights;
 	layout (location = 7) in vec3 MorphTarget;
 
-	layout(location = LOCATION_HEAD) in mat4 model;
+	#ifdef KAIJU_PAGED_VERTEX
+		// SplitStaticTail aligns the absolute source word offset to a mat4.
+		// Keep host loads behind a branch for cold pages only.
+		layout(location = LOCATION_HEAD) in uint modelWord;
+		layout(std430, set = 1, binding = 0) readonly buffer LocalModels { mat4 localModels[]; };
+		layout(std430, set = 1, binding = 1) readonly buffer HostModels { mat4 hostModels[]; };
+		mat4 pagedModel() {
+			uint index = (modelWord & 0x7fffffffu) >> 4;
+			[[branch]] if ((modelWord & 0x80000000u) != 0u) return hostModels[index];
+			return localModels[index];
+		}
+		#define model pagedModel()
+	#else
+		layout(location = LOCATION_HEAD) in mat4 model;
+	#endif
 #endif
 
 #ifdef LAYOUT_VERT_COLOR
@@ -226,12 +282,13 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 		return v3 / -res.w;
 	}
 
+	#ifdef SKINNING
+	#include "skin_matrix.glsl"
+	#endif
+
 	mat4 skinMatrix() {
 	#ifdef SKINNING
-		return JointWeights.x * jointTransforms[gl_InstanceIndex][JointIds.x]
-			+ JointWeights.y * jointTransforms[gl_InstanceIndex][JointIds.y]
-			+ JointWeights.z * jointTransforms[gl_InstanceIndex][JointIds.z]
-			+ JointWeights.w * jointTransforms[gl_InstanceIndex][JointIds.w];
+		return skinMatrix(skinData[gl_InstanceIndex].xy);
 	#else
 		return mat4(1.0);
 	#endif
@@ -252,12 +309,18 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 	void calcVertexLightInformation() {
 	#if defined(LAYOUT_FRAG_LIGHT_COUNT) && defined(LAYOUT_FRAG_LIGHT_T_POS) && defined(LAYOUT_FRAG_LIGHT_T_DIR) && defined(LAYOUT_FRAG_POS_LIGHT_SPACE) && defined(LAYOUT_FRAG_LIGHT_INDEXES) && defined(LAYOUT_FRAG_LIGHT_COUNT) && defined(LAYOUT_FRAG_TANGENT_VIEW_POS) && defined(LAYOUT_FRAG_TANGENT_FRAG_POS) && defined(LAYOUT_FRAG_NORMAL)
 		mat3 nmlMat = transpose(inverse(mat3(model)));
-		vec3 T = normalize(nmlMat * Tangent.xyz);
 		vec3 N = normalize(nmlMat * Normal);
-		// re-orthogonalize T with respect to N
-		T = normalize(T - dot(T, N) * N);
+		vec3 T = nmlMat * Tangent.xyz;
+		if (dot(T, T) <= 0.00000001) {
+			vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+			T = normalize(cross(up, N));
+		} else {
+			T = normalize(T);
+			// re-orthogonalize T with respect to N
+			T = normalize(T - dot(T, N) * N);
+		}
 		// then retrieve perpendicular vector B with the cross product of T and N
-		vec3 B = cross(N, T);
+		vec3 B = cross(N, T) * (Tangent.w < 0.0 ? -1.0 : 1.0);
 		mat3 TBN = transpose(mat3(T, B, N));
 		fragLightCount = 0;
 		for (int i = 0; i < NR_LIGHTS; ++i) {
@@ -340,6 +403,26 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 ////////////////////////////////////////////////////////////////////////////////
 // Fragment shader helper functions
 ////////////////////////////////////////////////////////////////////////////////
+#if defined(FRAGMENT_SHADER) || defined(KAIJU_CAMERA_COMPUTE)
+	vec3 pbrSrgbToLinear(vec3 color) {
+		color = max(color, vec3(0.0));
+		// Base color and emission use sRGB bytes in UNORM textures.
+		return mix(pow((color + 0.055) / 1.055, vec3(2.4)), color / 12.92,
+			lessThanEqual(color, vec3(0.04045)));
+	}
+
+	vec3 pbrLinearToSrgb(vec3 color) {
+		vec3 c = max(color, vec3(0.0));
+		return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055,
+			12.92 * c, lessThanEqual(c, vec3(0.0031308)));
+	}
+
+	vec3 pbrAcesTonemap(vec3 color) {
+		vec3 x = clamp(color, vec3(0.0), vec3(65504.0));
+		return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+	}
+
+#endif
 #ifdef FRAGMENT_SHADER
 	const vec2 poissonDisk[16] = vec2[](
 		vec2(-0.94201624, -0.39906216),
@@ -372,7 +455,7 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 	#ifdef HAS_GBUFFER
 		void processGBuffer(vec3 nml) {
 		#ifndef OIT
-			outPosition = vec4(fragPos, uintBitsToFloat(fragFlags));
+			outPosition = vec4(fragPos, uintBitsToFloat(fragFlags | 0x40000000u));
 			outNormal = vec4(nml, 0.0);
 		#endif
 		}
@@ -385,6 +468,9 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 			discard;
 		}
 		float weight = clamp(pow(min(1.0, inColor.a * 10.0) + 0.01, 3.0) * 1e8 * pow(1.0 - gl_FragCoord.z * 0.9, 3.0), 1e-2, 3e3);
+		// Common scaling cancels in the resolve and leaves FP16 headroom
+		// for bright surfaces behind multiple layers of transparency.
+		if (sceneSky.w > 0.0) weight *= 1.0 / 3000.0;
 		outColor = vec4(inColor.rgb * inColor.a, inColor.a) * weight;
 	#else
 		if (inColor.a < (1.0 - 0.001)) {
@@ -431,53 +517,115 @@ layout(set = 0, binding = 0) readonly uniform UniformBufferObject {
 	}
 
 	#ifdef SHADOW_SAMPLERS
-		int selectCSMLayer() {
-			vec4 fragPosViewSpace = view * vec4(fragPos, 1.0);
-			float depthValue = abs(fragPosViewSpace.z);
-			int layer = -1;
-			for (int i = 0; i < cascadeCount; ++i) {
-				if (depthValue < cascadePlaneDistances[i] - (cascadePlaneDistances[i] * 0.075)) {
-					layer = i;
-					break;
-				}
-			}
-			if (layer == -1) {
-				layer = cascadeCount;
-			}
-			return layer;
+		// Bilinear PCF compares four actual depths, avoiding interpolation
+		// between unrelated foreground and background depths on foliage.
+		#include "shadow_filter.glsl"
+		#ifdef KAIJU_OPAQUE
+		vec3 receiverPlane;
+		vec2 receiverGradient;
+
+		// The four depths in a gather are ordered (01, 11, 10, 00).
+		// Shift the receiver plane to the first texel of each 2x2 block.
+		float closeShadowBlock(vec2 uv, vec2 texel, vec2 offset, vec4 reference,
+				vec2 dz, vec2 wx, vec2 wy) {
+			vec4 taps = textureGather(shadowMap[0], uv + offset * texel);
+			vec4 hits = vec4(lessThan(taps, reference + dot(offset, dz)));
+			return dot(hits, wx.xyyx * wy.yyxx);
 		}
 
-		float directShadowCalculation(vec3 normal, vec3 lightDir, int lightIdx, float farPlane) {
-			int layer = selectCSMLayer();
-			vec4 fragPosLightSpace = vertLights[lightIdx].matrix[layer] * vec4(fragPos, 1.0);
-			// Perform perspective divide
-			vec3 projCoords = fragPosLightSpace.xyz / fragPosLightSpace.w;
-			// Transform to [0,1] range
-			projCoords.xy = projCoords.xy * 0.5 + 0.5;
-			// Get closest depth value from light's perspective
-			// (using [0,1] range fragPosLight as coords)
-			float closestDepth = texture(shadowMap[layer], projCoords.xy).r;
-			// Get depth of current fragment from light's perspective
-			float currentDepth = projCoords.z;
-			float bias = max(0.001 * (1.0 - dot(normal, lightDir)), 0.001);
-			if (layer == cascadeCount) {
-				bias *= 1 / (farPlane * 0.5);
-			} else {
-				bias *= 1 / (cascadePlaneDistances[layer] * 0.5);
+		float closeCascadePCF(vec3 coords, float depthSlope, vec2 origin) {
+			vec2 size = vec2(textureSize(shadowMap[0], 0));
+			vec2 texel = 1.0 / size;
+			// Keep all 16 taps inside the logical map before ring wrapping.
+			vec2 pixel = clamp(coords.xy * size, vec2(2), size - 2.0) - 0.5;
+			vec2 uv = (floor(pixel) + 1.0) * texel + origin;
+			vec2 f = fract(pixel);
+			vec2 dz = receiverGradient * texel;
+			float bias = 1.5 / 65535.0 + depthSlope * texel.x;
+			vec4 ref = coords.z - bias - dot(f, dz) + vec4(dz.y, dz.x + dz.y, dz.x, 0.0);
+
+			// Bilinearly translate a [1 2 1] tent along each axis. Both
+			// sets of weights sum to four regardless of sub-texel position.
+			vec4 x = vec4(1.0 - f.x, 2.0 - f.x, 1.0 + f.x, f.x);
+			vec4 y = vec4(1.0 - f.y, 2.0 - f.y, 1.0 + f.y, f.y);
+			return (
+				closeShadowBlock(uv, texel, vec2(-1,-1), ref, dz, x.xy, y.xy) +
+				closeShadowBlock(uv, texel, vec2( 1,-1), ref, dz, x.zw, y.xy) +
+				closeShadowBlock(uv, texel, vec2(-1, 1), ref, dz, x.xy, y.zw) +
+				closeShadowBlock(uv, texel, vec2( 1, 1), ref, dz, x.zw, y.zw)
+			) / 16.0;
+		}
+		#endif
+		float cascadePCF(sampler2D depthMap, vec3 coords, float depthSlope, vec2 origin) {
+			vec2 size = vec2(textureSize(depthMap, 0));
+			vec2 uv = clamp(coords.xy, 1.0 / size, 1.0 - 1.0 / size);
+			vec2 pixel = uv * size - 0.5;
+			vec2 weight = fract(pixel);
+			// Gather at the centre of the selected four texels. Hardware
+			// rounding near a texel boundary can otherwise shift the
+			// footprint by one while our bilinear weights stay unchanged.
+			uv = (floor(pixel) + 1.0) / size;
+			float bias = 1.5 / 65535.0 + depthSlope / size.x;
+			// Clamp in logical space. The repeat sampler then wraps each of
+			// the four taps independently at the physical attachment seam.
+			vec4 taps = textureGather(depthMap, uv + origin);
+			#ifdef KAIJU_OPAQUE
+			// Compare each opaque tap at its own point on the receiver.
+			// A single centre depth stripes large planes under a low sun.
+			vec2 dz = receiverGradient / size;
+			taps -= vec4(dz.y, dz.x + dz.y, dz.x, 0.0) - dot(weight, dz);
+			#endif
+			return shadowBilinearPCF(taps, coords.z - bias, weight);
+		}
+
+		float sampleCascade(vec3 normal, vec3 lightDir, int lightIdx, int shadowIndex, int layer) {
+			mat4 lightMatrix = vertLights[lightIdx].matrix[layer];
+			vec3 coords = (lightMatrix * vec4(fragPos, 1.0)).xyz;
+			coords.xy = coords.xy * 0.5 + 0.5;
+			if (any(lessThan(coords, vec3(0))) || any(greaterThan(coords, vec3(1)))) return 0.0;
+
+			// Convert one shadow texel to normalized depth via the orthographic
+			// scales. Limit slope bias on nearly grazing leaves.
+			mat3 axes = transpose(mat3(lightMatrix));
+			float scale = 2.0 * length(axes[2]) / max(length(axes[0]), 1e-6);
+			float cosine = clamp(dot(normal, lightDir), 0.0, 1.0);
+			float slope = scale * (0.25 + 1.5 * (1.0 - cosine));
+			#ifdef KAIJU_OPAQUE
+			vec3 plane = vec3(dot(receiverPlane, normalize(axes[0])),
+				dot(receiverPlane, normalize(axes[1])), dot(receiverPlane, normalize(axes[2])));
+			receiverGradient = -scale * plane.xy * sign(plane.z) / max(abs(plane.z), 0.125);
+			#endif
+			// Cascade choice varies within a draw. Keep descriptor indices
+			// constant so devices without nonuniform indexing can use CSM.
+			uint base = shadowOrigins >> (10 * layer);
+			vec2 origin = vec2(base & 31u, (base >> 5u) & 31u) / 32.0;
+			switch (shadowIndex + layer) {
+				case 0:
+					#ifdef KAIJU_OPAQUE
+					if (cascadeCount == 3) return closeCascadePCF(coords, slope, origin);
+					#endif
+					return cascadePCF(shadowMap[0], coords, slope, origin);
+				case 1: return cascadePCF(shadowMap[1], coords, slope, origin);
+				case 2: return cascadePCF(shadowMap[2], coords, slope, origin);
+				default: return 0.0;
 			}
-			float shadow = 0.0;
-			int samples = 16;
-			vec2 texelSize = 1.0 / vec2(textureSize(shadowMap[layer], 0));
-			for(int i = 0; i < samples; ++i) {
-				vec2 offset = poissonDisk[i] * texelSize * 1.5;  // Tune radius (1.0-2.0) for penumbra
-				float pcfDepth = texture(shadowMap[layer], projCoords.xy + offset).r;
-				shadow += (currentDepth - bias) > pcfDepth ? 1.0 : 0.0;
-			}
-			shadow /= float(samples);
-			if (projCoords.z > 1.0) {
-				shadow = 0.0;
-			}
-			return shadow;
+		}
+
+		float directShadowCalculation(vec3 normal, vec3 lightDir, int lightIdx, int shadowIndex) {
+			float depth = -(view * vec4(fragPos, 1.0)).z;
+			int count = min(cascadeCount, 3);
+			int layer = 0;
+			while (layer < count && depth > cascadePlaneDistances[layer]) ++layer;
+			if (layer >= count || depth < 0.0) return 0.0;
+			float shadow = sampleCascade(normal, lightDir, lightIdx, shadowIndex, layer);
+			float fraction = -cascadePlaneDistances.w;
+			if (fraction <= 0.0) return shadow;
+			float end = cascadePlaneDistances[layer];
+			float start = layer == 0 ? 0.0 : cascadePlaneDistances[layer-1];
+			float fade = end - (end - start) * fraction;
+			if (depth <= fade) return shadow;
+			float next = layer+1 < count ? sampleCascade(normal, lightDir, lightIdx, shadowIndex, layer+1) : 0.0;
+			return mix(shadow, next, smoothstep(fade, end, depth));
 		}
 
 		float spotShadowCalculation(vec4 fragPosLightSpace, vec3 normal, vec3 lightDir, float near, float far, int lightIdx) {

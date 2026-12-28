@@ -1,49 +1,20 @@
 /******************************************************************************/
 /* editor_logging.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package editor_logging
 
 import (
-	"kaijuengine.com/engine"
-	"kaijuengine.com/engine/systems/logging"
-	"kaijuengine.com/platform/profiler/tracing"
 	"strings"
 	"sync"
 	"time"
 	"weak"
+
+	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/systems/logging"
+	"kaijuengine.com/platform/profiler/tracing"
 )
 
 type Logging struct {
@@ -111,11 +82,27 @@ func (l *Logging) Initialize(host *engine.Host, logStream *logging.LogStream) {
 	})
 }
 
-func (l *Logging) Clear()              { l.all = l.all[:0] }
+func (l *Logging) Clear() {
+	l.mutex.Lock()
+	l.all = nil
+	l.mutex.Unlock()
+}
+
 func (l *Logging) All() []Message      { return l.all }
 func (l *Logging) Infos() []Message    { return l.filter("info") }
 func (l *Logging) Warnings() []Message { return l.filter("warn") }
 func (l *Logging) Errors() []Message   { return l.filter("error") }
+
+// Bind replays startup messages and installs the same handler for new ones.
+// Like OnNewLog, the handler runs under the log lock and must only queue work.
+func (l *Logging) Bind(handler func(Message)) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.OnNewLog = handler
+	for _, msg := range l.all {
+		handler(msg)
+	}
+}
 
 func (l *Logging) add(msg string, trace []string) {
 	defer tracing.NewRegion("Logging.add").End()

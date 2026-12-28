@@ -1,71 +1,55 @@
 /******************************************************************************/
 /* gpu_painter.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/engine/collision"
+	"sync"
+	"unsafe"
+
+	"kaijuengine.com/engine/geometry"
 	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/gpu_types"
 )
 
 type GPUPainter struct {
+	drawScratch           vulkanDrawScratch
 	caches                RenderCaches
 	imageIndex            [maxFramesInFlight]uint32
-	descriptorPools       []GPUDescriptorPool
+	descriptorPools                []gpu_types.DescriptorPool
+	updateAfterBindDescriptorPools []gpu_types.DescriptorPool
+	updateAfterBindLayouts         map[unsafe.Pointer]struct{}
 	currentFrame          int
-	combinedDrawings      Drawings
+	combinedTargets       combinedTargetDrawCache
 	combinedDrawingCuller combinedDrawingCuller
+	preRunsMu             sync.Mutex
+	preRunsClosed         bool
 	preRuns               []func()
 	writtenCommands       []CommandRecorder
 	combineCmds           [maxFramesInFlight]CommandRecorder
 	blitCmds              [maxFramesInFlight]CommandRecorder
+	targetCombineCmds     [maxFramesInFlight][]CommandRecorder
+	targetCombineCmdCount [maxFramesInFlight]int
+	targetBlitCmds        [maxFramesInFlight][]CommandRecorder
+	targetBlitCmdCount    [maxFramesInFlight]int
 	fallbackShadowMap     *Texture
 	fallbackCubeShadowMap *Texture
 	computeTasks          []ComputeTask
-	computeQueue          GPUQueue
+	frameCompute          frameComputeQueue
+	computeQueue          gpu_types.Queue
 }
 
 type combinedDrawingCuller struct{}
 
-func (combinedDrawingCuller) IsInView(collision.AABB) bool { return true }
-func (combinedDrawingCuller) ViewChanged() bool            { return true }
+func (combinedDrawingCuller) IsInView(geometry.AABB) bool { return true }
+func (combinedDrawingCuller) ViewChanged() bool           { return true }
 
 type ComputeTask struct {
 	Shader         *Shader
-	DescriptorSets []GPUDescriptorSet
+	DescriptorSets []gpu_types.DescriptorSet
 	WorkGroups     [3]uint32
 }
 
@@ -76,6 +60,89 @@ func (g *GPUPainter) forceQueueCommand(cmd CommandRecorder, isPrePass bool) {
 		cmd.stage = 1
 	}
 	g.writtenCommands = append(g.writtenCommands, cmd)
+}
+
+func (g *GPUPainter) resetTargetBlitCommands(frame int) {
+	if frame >= 0 && frame < len(g.targetBlitCmdCount) {
+		g.targetCombineCmdCount[frame] = 0
+		g.targetBlitCmdCount[frame] = 0
+	}
+}
+
+func (g *GPUPainter) nextTargetCombineCommand(device *GPUDevice) (*CommandRecorder, error) {
+	defer tracing.NewRegion("GPUPainter.nextTargetCombineCommand").End()
+	return g.nextTargetCommand(device, &g.targetCombineCmds, &g.targetCombineCmdCount)
+}
+
+func (g *GPUPainter) nextTargetBlitCommand(device *GPUDevice) (*CommandRecorder, error) {
+	defer tracing.NewRegion("GPUPainter.nextTargetBlitCommand").End()
+	return g.nextTargetCommand(device, &g.targetBlitCmds, &g.targetBlitCmdCount)
+}
+
+func (g *GPUPainter) nextTargetCommand(device *GPUDevice, commands *[maxFramesInFlight][]CommandRecorder, counts *[maxFramesInFlight]int) (*CommandRecorder, error) {
+	frame := device.Painter.currentFrame
+	idx := counts[frame]
+	if idx >= len(commands[frame]) {
+		cmd, err := NewCommandRecorder(device)
+		if err != nil {
+			return nil, err
+		}
+		commands[frame] = append(commands[frame], cmd)
+	} else {
+		commands[frame][idx].Reset()
+	}
+	counts[frame]++
+	cmd := &commands[frame][idx]
+	cmd.Begin()
+	return cmd, nil
+}
+
+func (g *GPUPainter) destroyTargetBlitCommands(device *GPUDevice) {
+	defer tracing.NewRegion("GPUPainter.destroyTargetBlitCommands").End()
+	g.destroyTargetCommands(device, &g.targetCombineCmds, &g.targetCombineCmdCount)
+	g.destroyTargetCommands(device, &g.targetBlitCmds, &g.targetBlitCmdCount)
+}
+
+func (g *GPUPainter) destroyTargetCommands(device *GPUDevice, commands *[maxFramesInFlight][]CommandRecorder, counts *[maxFramesInFlight]int) {
+	for frame := 0; frame < len(commands); frame++ {
+		for i := range commands[frame] {
+			commands[frame][i].Destroy(device)
+		}
+		commands[frame] = nil
+		counts[frame] = 0
+	}
+}
+
+func (g *GPUPainter) enqueuePreRun(fn func()) {
+	if fn == nil {
+		return
+	}
+	g.preRunsMu.Lock()
+	if !g.preRunsClosed {
+		g.preRuns = append(g.preRuns, fn)
+	}
+	g.preRunsMu.Unlock()
+}
+
+func (g *GPUPainter) takePreRuns() []func() {
+	g.preRunsMu.Lock()
+	if len(g.preRuns) == 0 {
+		g.preRunsMu.Unlock()
+		return nil
+	}
+	runs := g.preRuns
+	g.preRuns = nil
+	g.preRunsMu.Unlock()
+	return runs
+}
+
+func (g *GPUPainter) closePreRuns() []func() {
+	g.preRunsMu.Lock()
+	g.preRunsClosed = true
+	runs := g.preRuns
+	g.preRuns = nil
+	g.preRunsMu.Unlock()
+	return runs
 }
 
 func (g *GPUPainter) DestroyDescriptorPools(device *GPUDevice) {

@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* gpu_physical_device_vulkan.go                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -39,32 +9,34 @@ package rendering
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"unsafe"
 
 	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/gpu_types"
 	vk "kaijuengine.com/rendering/vulkan"
 	"kaijuengine.com/rendering/vulkan_const"
 )
 
-func (g *GPUPhysicalDevice) formatPropertiesImpl(format GPUFormat) GPUFormatProperties {
+func (g *GPUPhysicalDevice) formatPropertiesImpl(format gpu_types.Format) gpu_types.FormatProperties {
 	defer tracing.NewRegion("GPUPhysicalDevice.formatPropertiesImpl").End()
 	var formatProps vk.FormatProperties
 	vk.GetPhysicalDeviceFormatProperties(vk.PhysicalDevice(g.handle),
-		gpuFormatToVulkan[format], &formatProps)
-	props := GPUFormatProperties{}
-	props.LinearTilingFeatures.fromVulkan(formatProps.LinearTilingFeatures)
-	props.OptimalTilingFeatures.fromVulkan(formatProps.OptimalTilingFeatures)
-	props.BufferFeatures.fromVulkan(formatProps.BufferFeatures)
+		gpu_types.FormatToVulkan[format], &formatProps)
+	props := gpu_types.FormatProperties{}
+	props.LinearTilingFeatures.FromVulkan(formatProps.LinearTilingFeatures)
+	props.OptimalTilingFeatures.FromVulkan(formatProps.OptimalTilingFeatures)
+	props.BufferFeatures.FromVulkan(formatProps.BufferFeatures)
 	return props
 }
 
-func (g *GPUPhysicalDevice) findMemoryTypeImpl(typeFilter uint32, properties GPUMemoryPropertyFlags) int {
+func (g *GPUPhysicalDevice) findMemoryTypeImpl(typeFilter uint32, properties gpu_types.MemoryPropertyFlags) int {
 	defer tracing.NewRegion("GPUPhysicalDevice.findMemoryTypeImpl").End()
 	var memProperties vk.PhysicalDeviceMemoryProperties
 	vk.GetPhysicalDeviceMemoryProperties(vk.PhysicalDevice(g.handle), &memProperties)
 	found := -1
-	vkProperties := properties.toVulkan()
+	vkProperties := properties.ToVulkan()
 	for i := uint32(0); i < memProperties.MemoryTypeCount && found < 0; i++ {
 		memType := memProperties.MemoryTypes[i]
 		propMatch := (memType.PropertyFlags & vkProperties) == vkProperties
@@ -75,11 +47,49 @@ func (g *GPUPhysicalDevice) findMemoryTypeImpl(typeFilter uint32, properties GPU
 	return found
 }
 
-func (g *GPUPhysicalDevice) refreshSurfaceCapabilitiesImpl(surface unsafe.Pointer) {
+func (g *GPUPhysicalDevice) refreshSurfaceCapabilitiesImpl(surface unsafe.Pointer) error {
 	defer tracing.NewRegion("GPUPhysicalDevice.refreshSurfaceCapabilitiesImpl").End()
 	var capabilities vk.SurfaceCapabilities
-	vk.GetPhysicalDeviceSurfaceCapabilities(vk.PhysicalDevice(g.handle), vk.Surface(surface), &capabilities)
-	g.SurfaceCapabilities.fromVulkan(capabilities)
+	if res := vk.GetPhysicalDeviceSurfaceCapabilities(vk.PhysicalDevice(g.handle), vk.Surface(surface), &capabilities); res != vulkan_const.Success {
+		return fmt.Errorf("query Vulkan surface capabilities: %v", res)
+	}
+	g.SurfaceCapabilities.FromVulkan(capabilities)
+	return nil
+}
+
+// Present modes belong to the physical device and surface pair. The
+// advertised list can grow or shrink between the two Vulkan queries.
+func (g *GPUPhysicalDevice) refreshPresentModes(surface vk.Surface) error {
+	device := vk.PhysicalDevice(g.handle)
+	for range 3 {
+		var count uint32
+		if res := vk.GetPhysicalDeviceSurfacePresentModes(device, surface, &count, nil); res != vulkan_const.Success {
+			return fmt.Errorf("query Vulkan presentation mode count: %v", res)
+		}
+		if count == 0 {
+			return errors.New("surface has no Vulkan presentation modes")
+		}
+		modes := make([]vulkan_const.PresentMode, count)
+		res := vk.GetPhysicalDeviceSurfacePresentModes(device, surface, &count, &modes[0])
+		if res == vulkan_const.Incomplete {
+			continue
+		}
+		if res != vulkan_const.Success {
+			return fmt.Errorf("query Vulkan presentation modes: %v", res)
+		}
+		supported := make([]gpu_types.PresentMode, 0, count)
+		for _, mode := range modes[:count] {
+			if m, ok := gpu_types.PresentModeFromVulkan[mode]; ok {
+				supported = append(supported, m)
+			}
+		}
+		if len(supported) == 0 {
+			return errors.New("surface has no recognized Vulkan presentation modes")
+		}
+		g.PresentModes = supported
+		return nil
+	}
+	return errors.New("incomplete Vulkan presentation mode list")
 }
 
 func listPhysicalGpuDevicesImpl(inst *GPUApplicationInstance) ([]GPUPhysicalDevice, error) {
@@ -131,35 +141,44 @@ func listPhysicalGpuDevicesImpl(inst *GPUApplicationInstance) ([]GPUPhysicalDevi
 				Version: availableExtensions[j].SpecVersion,
 			}
 		}
+		if devices[i].Properties.ApiVersion >= vulkan_const.ApiVersion12 ||
+			devices[i].IsExtensionSupported(vulkan_const.ExtDescriptorIndexingExtensionName) {
+			indexing := vk.PhysicalDeviceDescriptorIndexingProperties{
+				SType: vulkan_const.StructureTypePhysicalDeviceDescriptorIndexingProperties,
+			}
+			props2 := vk.PhysicalDeviceProperties2{
+				SType: vulkan_const.StructureTypePhysicalDeviceProperties2,
+				PNext: unsafe.Pointer(&indexing),
+			}
+			if vk.GetPhysicalDeviceProperties2(vkDevices[i], &props2) {
+				devices[i].Properties.Limits.MaxPerStageDescriptorUpdateAfterBindSamplers = indexing.MaxPerStageDescriptorUpdateAfterBindSamplers
+				devices[i].Properties.Limits.MaxPerStageDescriptorUpdateAfterBindSampledImages = indexing.MaxPerStageDescriptorUpdateAfterBindSampledImages
+				devices[i].Properties.Limits.MaxDescriptorSetUpdateAfterBindSamplers = indexing.MaxDescriptorSetUpdateAfterBindSamplers
+				devices[i].Properties.Limits.MaxDescriptorSetUpdateAfterBindSampledImages = indexing.MaxDescriptorSetUpdateAfterBindSampledImages
+			}
+		}
 		// Surface capabilities
-		var capabilities vk.SurfaceCapabilities
-		vk.GetPhysicalDeviceSurfaceCapabilities(vkDevices[i], vkSurface, &capabilities)
-		devices[i].SurfaceCapabilities.fromVulkan(capabilities)
+		if err := devices[i].refreshSurfaceCapabilitiesImpl(inst.Surface.handle); err != nil {
+			slog.Warn("GPU cannot query this surface", "device", i, "error", err)
+			continue
+		}
 		// Surface formats
 		var formatCount uint32
 		vk.GetPhysicalDeviceSurfaceFormats(vkDevices[i], vkSurface, &formatCount, nil)
 		if formatCount > 0 {
-			devices[i].SurfaceFormats = make([]GPUSurfaceFormat, formatCount)
+			devices[i].SurfaceFormats = make([]gpu_types.SurfaceFormat, formatCount)
 			formats := make([]vk.SurfaceFormat, formatCount)
 			vk.GetPhysicalDeviceSurfaceFormats(vkDevices[i], vkSurface, &formatCount, &formats[0])
 			for j := range formats {
-				sf := GPUSurfaceFormat{
-					Format: formatFromVulkan(formats[j].Format),
+				sf := gpu_types.SurfaceFormat{
+					Format: gpu_types.FormatFromVulkan(formats[j].Format),
 				}
-				sf.ColorSpace.fromVulkan(formats[j].ColorSpace)
+				sf.ColorSpace.FromVulkan(formats[j].ColorSpace)
 				devices[i].SurfaceFormats[j] = sf
 			}
 		}
-		// Present modes
-		var presentModeCount uint32
-		vk.GetPhysicalDeviceSurfacePresentModes(vkDevices[i], vkSurface, &presentModeCount, nil)
-		if presentModeCount > 0 {
-			devices[i].PresentModes = make([]GPUPresentMode, presentModeCount)
-			presentModes := make([]vulkan_const.PresentMode, presentModeCount)
-			vk.GetPhysicalDeviceSurfacePresentModes(vkDevices[i], vkSurface, &presentModeCount, &presentModes[0])
-			for j := range presentModes {
-				devices[i].PresentModes[j] = presentModeFromVulkan(presentModes[j])
-			}
+		if err := devices[i].refreshPresentModes(vkSurface); err != nil {
+			slog.Warn("GPU cannot present to this surface", "device", i, "error", err)
 		}
 	}
 	return devices, nil
@@ -250,18 +269,18 @@ func mapPhysicalDeviceProperties(prop vk.PhysicalDeviceProperties) GPUPhysicalDe
 	}
 }
 
-func mapPhysicalDeviceType(typ vulkan_const.PhysicalDeviceType) GPUPhysicalDeviceType {
+func mapPhysicalDeviceType(typ vulkan_const.PhysicalDeviceType) gpu_types.PhysicalDeviceType {
 	switch typ {
 	case vulkan_const.PhysicalDeviceTypeOther:
-		return GPUPhysicalDeviceTypeOther
+		return gpu_types.PhysicalDeviceTypeOther
 	case vulkan_const.PhysicalDeviceTypeIntegratedGpu:
-		return GPUPhysicalDeviceTypeIntegratedGpu
+		return gpu_types.PhysicalDeviceTypeIntegratedGpu
 	case vulkan_const.PhysicalDeviceTypeDiscreteGpu:
-		return GPUPhysicalDeviceTypeDiscreteGpu
+		return gpu_types.PhysicalDeviceTypeDiscreteGpu
 	case vulkan_const.PhysicalDeviceTypeVirtualGpu:
-		return GPUPhysicalDeviceTypeVirtualGpu
+		return gpu_types.PhysicalDeviceTypeVirtualGpu
 	case vulkan_const.PhysicalDeviceTypeCpu:
-		return GPUPhysicalDeviceTypeCpu
+		return gpu_types.PhysicalDeviceTypeCpu
 	}
 	slog.Error("invalid physical device mapping from vulkan to kaiju", "type", typ)
 	return 0
@@ -388,8 +407,32 @@ func mapPhysicalDeviceSparseProperties(sparse vk.PhysicalDeviceSparseProperties)
 	}
 }
 
-func mapSampleCountFlags(bits vk.SampleCountFlags) GPUSampleCountFlags {
+func mapSampleCountFlags(bits vk.SampleCountFlags) gpu_types.SampleCountFlags {
 	// Directly cast Vulkan sample count flag bits to the internal GPUSampleCountFlags type.
 	// The underlying values match (1, 2, 4, 8, 16, 32, 64), so a simple conversion is sufficient.
-	return GPUSampleCountFlags(bits)
+	return gpu_types.SampleCountFlags(bits)
+}
+
+func (g *GPUPhysicalDevice) maxUsableSampleCount() gpu_types.SampleCountFlags {
+	defer tracing.NewRegion("GPUPhysicalDevice.maxUsableSampleCount").End()
+	counts := vk.SampleCountFlags(g.Properties.Limits.FramebufferColorSampleCounts & g.Properties.Limits.FramebufferDepthSampleCounts)
+	if (counts & vk.SampleCountFlags(vulkan_const.SampleCount64Bit)) != 0 {
+		return gpu_types.SampleCount64Bit
+	}
+	if (counts & vk.SampleCountFlags(vulkan_const.SampleCount32Bit)) != 0 {
+		return gpu_types.SampleCount32Bit
+	}
+	if (counts & vk.SampleCountFlags(vulkan_const.SampleCount16Bit)) != 0 {
+		return gpu_types.SampleCount16Bit
+	}
+	if (counts & vk.SampleCountFlags(vulkan_const.SampleCount8Bit)) != 0 {
+		return gpu_types.SampleCount8Bit
+	}
+	if (counts & vk.SampleCountFlags(vulkan_const.SampleCount4Bit)) != 0 {
+		return gpu_types.SampleCount4Bit
+	}
+	if (counts & vk.SampleCountFlags(vulkan_const.SampleCount2Bit)) != 0 {
+		return gpu_types.SampleCount2Bit
+	}
+	return gpu_types.SampleCount1Bit
 }

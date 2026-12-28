@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* content_previewer.go                                                       */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package content_previews
@@ -40,6 +10,13 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+
 	"kaijuengine.com/editor/project/project_database/content_database"
 	"kaijuengine.com/editor/project/project_file_system"
 	"kaijuengine.com/engine"
@@ -47,25 +24,21 @@ import (
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
 	"kaijuengine.com/rendering"
-	"log/slog"
-	"os"
-	"path/filepath"
-	"sync"
+	"kaijuengine.com/rendering/loaders/kaiju_mesh"
+	"kaijuengine.com/rendering/textures"
 )
 
-const (
-	sphereRadius   = 1
-	sphereSegments = 32
-)
+const contentPreviewCacheVersion = "v2"
 
 type ContentPreviewer struct {
-	ed              EditorInterface
-	pending         []string
-	mat             *rendering.Material
-	cam             cameras.Camera
-	sphereTransform matrix.Transform
-	mutex           sync.Mutex
-	inProc          bool
+	ed           EditorInterface
+	pending      []string
+	queued       map[string]bool
+	sourceInputs map[string][]string
+	mat          *rendering.Material
+	cam          cameras.Camera
+	mutex        sync.Mutex
+	inProc       bool
 }
 
 func (p *ContentPreviewer) Initialize(ed EditorInterface) error {
@@ -82,52 +55,176 @@ func (p *ContentPreviewer) Initialize(ed EditorInterface) error {
 	p.cam = cameras.NewStandardCamera(float32(rp.Width()), float32(rp.Height()),
 		float32(rp.Width()), float32(rp.Height()), matrix.Vec3Zero())
 	p.cam.SetPositionAndLookAt(pos, matrix.Vec3Zero())
-	p.sphereTransform.Initialize(p.ed.Host().WorkGroup())
+	ed.Events().OnContentChangesSaved.Add(p.contentSaved)
+	ed.Events().OnContentRemoved.Add(func(ids []string) {
+		p.mutex.Lock()
+		defer p.mutex.Unlock()
+		for _, id := range ids {
+			delete(p.sourceInputs, id)
+		}
+	})
 	return nil
+}
+
+func (p *ContentPreviewer) trackInputs(id string, inputs []string) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.sourceInputs == nil {
+		p.sourceInputs = make(map[string][]string)
+	}
+	p.sourceInputs[id] = inputs
+}
+
+func (p *ContentPreviewer) contentSaved(id string) {
+	var ids []string
+	if cc, err := p.ed.Cache().Read(id); err == nil && HasSourcePreview(cc) {
+		// A rapid save can preserve the previous file timestamp. Treat an
+		// explicit terrain save as newer than its cached thumbnail.
+		if cc.IsTerrain() {
+			_ = p.DeletePreviewImage(id)
+		}
+		ids = append(ids, id)
+	}
+	p.mutex.Lock()
+	for owner, inputs := range p.sourceInputs {
+		if owner != id && slices.Contains(inputs, id) {
+			ids = append(ids, owner)
+		}
+	}
+	p.mutex.Unlock()
+	if len(ids) > 0 {
+		p.GeneratePreviews(ids)
+	}
 }
 
 func (p *ContentPreviewer) GeneratePreviews(ids []string) {
 	defer tracing.NewRegion("ContentPreviewer.GeneratePreviews").End()
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	p.pending = append(p.pending, ids...)
-	if p.inProc {
+	// The shelves request submesh thumbnails only when expanded. Keep
+	// expandPreviewIds for invalidation, which must include unseen children.
+	// Coalesce pending requests, but allow a save during a render to queue
+	// another check against the newer source.
+	if p.queued == nil {
+		p.queued = make(map[string]bool)
+	}
+	wasEmpty := len(p.pending) == 0
+	for _, id := range ids {
+		if id != "" && !p.queued[id] {
+			p.pending = append(p.pending, id)
+			p.queued[id] = true
+		}
+	}
+	if p.inProc || !wasEmpty || len(p.pending) == 0 {
 		return
 	}
 	// goroutine
 	go p.nextPreview()
 }
 
+func (p *ContentPreviewer) expandPreviewIds(ids []string) []string {
+	expanded := make([]string, 0, len(ids))
+	for _, id := range ids {
+		expanded = append(expanded, id)
+		ref := kaiju_mesh.ParseMeshRef(id)
+		if ref.Key != "" {
+			continue
+		}
+		cc, err := p.ed.Cache().Read(ref.Asset)
+		if err != nil || cc.Config.Type != (content_database.Mesh{}).TypeName() ||
+			cc.Config.Mesh == nil || len(cc.Config.Mesh.Submeshes) <= 1 {
+			continue
+		}
+		for i := range cc.Config.Mesh.Submeshes {
+			submesh := &cc.Config.Mesh.Submeshes[i]
+			if submesh.Key != "" && !submesh.Missing {
+				expanded = append(expanded, kaiju_mesh.MeshRefString(ref.Asset, submesh.Key))
+			}
+		}
+	}
+	return expanded
+}
+
+// RefreshGuid invalidates previews for the asset, its submeshes and changed
+// owners. Remap pending work so a queued job never needs the old cache entry.
+func (p *ContentPreviewer) RefreshGuid(from, to string, affected []string) {
+	ids := append([]string{to}, affected...)
+	p.mutex.Lock()
+	delete(p.sourceInputs, from)
+	for i, id := range p.pending {
+		if kaiju_mesh.ParseMeshRef(id).Asset == from {
+			p.pending[i] = to + id[len(from):]
+			delete(p.queued, id)
+			p.queued[p.pending[i]] = true
+		}
+	}
+	p.mutex.Unlock()
+	for _, id := range p.expandPreviewIds(ids) {
+		if kaiju_mesh.ParseMeshRef(id).Asset == to {
+			old := from + id[len(to):]
+			_ = p.DeletePreviewImage(old)
+			p.ed.Host().TextureCache().RenameTexture(previewTextureKey(old), previewTextureKey(id))
+		}
+		_ = p.DeletePreviewImage(id)
+	}
+	p.GeneratePreviews(ids)
+}
+
 func (p *ContentPreviewer) DeletePreviewImage(id string) error {
 	defer tracing.NewRegion("ContentPreviewer.DeletePreviewImage").End()
-	path := filepath.Join(project_file_system.EditorCacheContentPreviews, id)
+	path := p.previewPath(id)
+	_ = p.ed.ProjectFileSystem().Remove(stageInputsPath(path))
 	return p.ed.ProjectFileSystem().Remove(path)
 }
 
 func (p *ContentPreviewer) LoadPreviewImage(id string) (*rendering.Texture, error) {
 	defer tracing.NewRegion("ContentPreviewer.LoadPreviewImage").End()
-	path := filepath.Join(project_file_system.EditorCacheContentPreviews, id)
-	data, err := p.ed.ProjectFileSystem().ReadFile(path)
+	host := p.ed.Host()
+	const filter = textures.TextureFilterLinear
+	// An old GPU texture can still be owned by submitted UI frames after a
+	// document is cleared or a dependency is missing. Hide it until the
+	// next successful in-place update.
+	if cc, err := p.ed.Cache().Read(id); err == nil && mayLosePreview(cc) && !p.previewExists(id) {
+		return nil, os.ErrNotExist
+	}
+	if tex, ok := host.TextureCache().Find(previewTextureKey(id), filter); ok {
+		return tex, nil
+	}
+	data, err := p.ed.ProjectFileSystem().ReadFile(p.previewPath(id))
 	if err != nil {
 		return nil, err
 	}
+	return cachedPreviewTexture(host.TextureCache(), previewTextureKey(id), data, filter)
+}
+
+func previewTextureKey(id string) string { return "preview_" + contentPreviewCacheVersion + "_" + id }
+
+// useCachedTexture attempts to insert the preview image data into the texture cache and returns the texture if successful.
+// This allows for efficient reuse of textures across multiple previews and avoids redundant GPU uploads if the texture already exists in the cache.
+func (p *ContentPreviewer) useCachedTexture(texKey string, data []byte, filter textures.Filter) (*rendering.Texture, error) {
+	defer tracing.NewRegion("ContentPreviewer.useCachedTexture").End()
 	host := p.ed.Host()
-	texKey := "preview_" + id
-	const filter = rendering.TextureFilterLinear
-	tex, err := host.TextureCache().Texture(texKey, filter)
-	if tex == nil || err != nil {
-		if tex, err = rendering.NewTextureFromImage(texKey, data, filter); err != nil {
-			return nil, err
-		}
-		host.TextureCache().InsertTexture(tex)
+	return cachedPreviewTexture(host.TextureCache(), texKey, data, filter)
+}
+
+func cachedPreviewTexture(textureCache *rendering.TextureCache, texKey string, data []byte, filter textures.Filter) (*rendering.Texture, error) {
+	if tex, ok := textureCache.Find(texKey, filter); ok {
+		return tex, nil
 	}
+	// UI panels sample one mip. Set that before upload even when the
+	// picker opens between a cache write and its notification.
+	tex, err := rendering.NewTextureFromImage(texKey, data, filter)
+	if err != nil {
+		return nil, err
+	}
+	tex.MipLevels = 1
+	textureCache.InsertTextureWithPriority(tex, rendering.TextureUploadPriorityHigh)
 	return tex, nil
 }
 
 func (p *ContentPreviewer) previewExists(id string) bool {
 	defer tracing.NewRegion("ContentPreviewer.previewExists").End()
-	path := filepath.Join(project_file_system.EditorCacheContentPreviews, id)
-	return p.ed.ProjectFileSystem().Exists(path)
+	return p.ed.ProjectFileSystem().Exists(p.previewPath(id))
 }
 
 func (p *ContentPreviewer) nextPreview() {
@@ -138,9 +235,10 @@ func (p *ContentPreviewer) nextPreview() {
 		p.mutex.Unlock()
 		return
 	}
-	if len(p.pending) > 0 {
+	for len(p.pending) > 0 && id == "" {
 		id = p.pending[0]
 		p.pending = p.pending[1:]
+		delete(p.queued, id)
 	}
 	p.inProc = id != ""
 	p.mutex.Unlock()
@@ -159,21 +257,26 @@ func (p *ContentPreviewer) completeProc() {
 
 func (p *ContentPreviewer) proc(id string) {
 	defer tracing.NewRegion("ContentPreviewer.proc").End()
-	cc, err := p.ed.Cache().Read(id)
+	ref := kaiju_mesh.ParseMeshRef(id)
+	cc, err := p.ed.Cache().Read(ref.Asset)
 	if err != nil {
 		slog.Error("failed to read the cache for content", "id", id, "error", err)
+		p.completeProc()
+		return
+	}
+	if HasSourcePreview(cc) {
+		// Mesh readback can advance the queue on the render thread.
+		go p.renderSourcePreview(cc)
 		return
 	}
 	if p.previewExists(id) {
-		p.ed.Events().OnContentPreviewGenerated.Execute(id)
+		p.publishPreview(id, nil)
 		p.completeProc()
 		return
 	}
 	switch cc.Config.Type {
 	case content_database.Mesh{}.TypeName():
 		p.renderMesh(id)
-	// case content_database.Material{}.TypeName():
-	// 	p.renderMaterial(id)
 	default:
 		p.completeProc()
 	}
@@ -182,15 +285,40 @@ func (p *ContentPreviewer) proc(id string) {
 func (p *ContentPreviewer) writePreviewFile(id string, data []byte) error {
 	defer tracing.NewRegion("ContentPreviewer.writePreviewFile").End()
 	pfs := p.ed.ProjectFileSystem()
-	dir := project_file_system.EditorCacheContentPreviews
+	path := p.previewPath(id)
+	dir := filepath.Dir(path)
 	pfs.MkdirAll(dir, os.ModePerm)
-	return pfs.WriteFile(filepath.Join(dir, id), data, os.ModePerm)
+	return pfs.WriteFile(path, data, os.ModePerm)
 }
 
-func (p *ContentPreviewer) readRenderPass(host *engine.Host, sd rendering.DrawInstance, id string) {
+func (p *ContentPreviewer) previewPath(id string) string {
+	return filepath.Join(project_file_system.EditorCacheContentPreviews, contentPreviewCacheVersion, previewFileName(id))
+}
+
+func previewFileName(id string) string {
+	replacer := strings.NewReplacer(
+		"<", "_", ">", "_", ":", "_", `"`, "_", "/", "_", "\\", "_",
+		"|", "_", "?", "_", "*", "_",
+	)
+	return replacer.Replace(id)
+}
+
+func (p *ContentPreviewer) readRenderPassAfterNextRender(host *engine.Host, id string, shaderData ...rendering.DrawInstance) {
+	host.RunAfterRender(func(*rendering.GPUDevice, engine.RenderFrame) {
+		p.readRenderPass(host, id, shaderData...)
+	})
+}
+
+func (p *ContentPreviewer) readRenderPass(host *engine.Host, id string, shaderData ...rendering.DrawInstance) {
 	defer p.completeProc()
+	defer func() {
+		for _, sd := range shaderData {
+			if sd != nil {
+				sd.Destroy()
+			}
+		}
+	}()
 	pixels, err := p.mat.RenderPass().Texture(0).ReadAllPixels(&host.Window.GpuHost)
-	sd.Destroy()
 	if err != nil {
 		slog.Error("failed to read the mesh preview image from GPU", "id", id, "error", err)
 		return
@@ -211,5 +339,5 @@ func (p *ContentPreviewer) readRenderPass(host *engine.Host, sd rendering.DrawIn
 		slog.Error("failed to write the mesh preview image cache file", "id", id, "error", err)
 		return
 	}
-	p.ed.Events().OnContentPreviewGenerated.Execute(id)
+	p.publishPreview(id, nil)
 }

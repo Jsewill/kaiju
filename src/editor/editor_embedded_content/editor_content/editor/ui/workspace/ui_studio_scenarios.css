@@ -1,0 +1,9 @@
+#scPanel { display:none; height:100%; width:100%; padding:0 6px; overflow-y:auto; overflow-x:hidden; }
+#scPanel button, #scPanel input, #scPanel select, #scPanel textarea { font-size:12px; padding:0 5px; }
+#scPanel button, #scPanel select, #scPanel input { flex:1; overflow:hidden; }
+#scPanel .scSmall { flex:none; width:64px; }
+#scPanel .scNote { height:22px; padding-top:3px; color:var(--text); overflow:hidden; white-space:nowrap; font-size:12px; }
+#scPanel .scHint { font-size:12px; color:var(--subtle); padding:6px 0; }
+#scPanel textarea { padding:6px; height:140px; line-height:16px; }
+#scPanel #scChanges { height:196px; }
+#scPanel .scEnd { height:14px; }

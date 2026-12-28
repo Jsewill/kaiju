@@ -20,6 +20,8 @@
 
 # Go workspace file
 go.work
+.gomodcache/
+.gotmp/
 
 bin/
 logs/
@@ -27,6 +29,14 @@ docs/api
 external/bin
 interpreter/kaiju-*
 *.zip
+!src/editor/editor_embedded_content/editor_content/fonts/*.strikes.zip
+.gocache
+.cache
+
+# Echo
+.echo/autosave.json
+.echo/chat-*.json
+.echo/trajectories/
 
 # Go pprof files
 heap.prof
@@ -45,3 +55,10 @@ kaiju_android.so
 
 # Game generated files
 game_content/
+/.run/*.run.xml
+
+# Toolings
+package-lock.json
+*.ps1
+!docs/examples/automation/mesh_terrain_compare.ps1
+src/editor/internal/updater/helper.bin

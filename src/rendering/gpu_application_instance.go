@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* gpu_application_instance.go                                                */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
@@ -41,6 +11,7 @@ import (
 
 	"kaijuengine.com/engine/assets"
 	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/textures"
 	vk "kaijuengine.com/rendering/vulkan"
 )
 
@@ -69,8 +40,7 @@ func (g *GPUApplicationInstance) PhysicalDevice() *GPUPhysicalDevice {
 	return &g.PrimaryDevice().PhysicalDevice
 }
 
-func (g *GPUApplicationInstance) Initialize(window RenderingContainer, app *GPUApplication, assets assets.Database) error {
-	defer tracing.NewRegion("GPUApplicationInstance.Initialize").End()
+func (g *GPUApplicationInstance) initializeVulkan(window RenderingContainer, app *GPUApplication, assets assets.Database) error {
 	g.dbg = &memoryDebugger{}
 	if err := g.Setup(window, app); err != nil {
 		return err
@@ -79,8 +49,10 @@ func (g *GPUApplicationInstance) Initialize(window RenderingContainer, app *GPUA
 	if err := g.Surface.Create(&g.GPUInstance, window); err != nil {
 		return err
 	}
-	// TODO:  Allow passing in the device selection method
 	if err := g.SelectPhysicalDevice(nil); err != nil {
+		// No logical device owns the instance or its surface on this path.
+		g.Destroy()
+		g.handle = nil
 		return err
 	}
 	if err := g.SetupLogicalDevice(g.primaryDeviceIndex); err != nil {
@@ -88,6 +60,7 @@ func (g *GPUApplicationInstance) Initialize(window RenderingContainer, app *GPUA
 	}
 	g.FinalizeLogicalDeviceSetup()
 	device := g.PrimaryDevice()
+	device.presentation.init(app.InitialPresentMode)
 	if err := device.CreateSwapChain(window, g); err != nil {
 		return err
 	}
@@ -110,7 +83,7 @@ func (g *GPUApplicationInstance) Initialize(window RenderingContainer, app *GPUA
 	if err := device.createGlobalUniforms(); err != nil {
 		return err
 	}
-	if err := device.createDescriptorPool(1000); err != nil {
+	if err := device.createDescriptorPool(false); err != nil {
 		return err
 	}
 	if err := swapChain.SetupSyncObjects(device); err != nil {
@@ -127,6 +100,7 @@ func (g *GPUApplicationInstance) Initialize(window RenderingContainer, app *GPUA
 			return err
 		}
 	}
+	device.presentation.finish(swapChain.requested, swapChain.policy(), nil)
 	return nil
 }
 
@@ -134,22 +108,33 @@ func (g *GPUApplicationInstance) SetupCaches(caches RenderCaches, width, height 
 	defer tracing.NewRegion("GPUApplicationInstance.SetupCaches").End()
 	device := g.PrimaryDevice()
 	device.Painter.caches = caches
+	if device.LogicalDevice.backend != nil {
+		return nil
+	}
 	var err error
-	device.Painter.fallbackShadowMap, err = caches.TextureCache().Texture(assets.TextureSquare, TextureFilterLinear)
+	device.Painter.fallbackShadowMap, err = caches.TextureCache().Texture(assets.TextureSquare, textures.TextureFilterLinear)
 	if err != nil {
 		return err
 	}
-	device.Painter.fallbackCubeShadowMap, err = caches.TextureCache().Texture(assets.TextureCube, TextureFilterLinear)
+	device.Painter.fallbackCubeShadowMap, err = caches.TextureCache().Texture(assets.TextureCube, textures.TextureFilterLinear)
 	if err != nil {
 		return err
 	}
-	device.Painter.fallbackCubeShadowMap.SetPendingDataDimensions(TextureDimensionsCube)
-	caches.TextureCache().CreatePending()
+	device.Painter.fallbackCubeShadowMap.SetPendingDataDimensions(textures.TextureDimensionsCube)
+	caches.TextureCache().ProcessPending()
 	return err
 }
 
 func (g *GPUApplicationInstance) Destroy() {
 	defer tracing.NewRegion("GPUApplicationInstance.Destroy").End()
+	if len(g.Devices) > 0 && g.PrimaryDevice().LogicalDevice.backend != nil {
+		g.PrimaryDevice().LogicalDevice.backend.Close()
+		g.Devices = nil
+		return
+	}
+	if g.dbg == nil {
+		return
+	}
 	g.dbg.remove(g.handle)
 	for i := range g.Devices {
 		device := &g.Devices[i]
@@ -157,18 +142,26 @@ func (g *GPUApplicationInstance) Destroy() {
 			continue
 		}
 		device.LogicalDevice.WaitForRender(device)
-		device.Painter.combinedDrawings.Destroy(device)
+		device.destroyGPUTiming()
+		device.Painter.combinedTargets.Destroy(device)
 		device.LogicalDevice.bufferTrash.Purge()
+		device.LogicalDevice.vfxArena.blocks.destroy(device)
+		device.LogicalDevice.instanceArena.destroy(device)
+		for _, shader := range device.vfx.shaders {
+			if shader != nil {
+				device.destroyShaderHandleImpl(shader.RenderId)
+			}
+		}
+		device.vfx = vfxCompute{}
 		for k := range device.LogicalDevice.renderPassCache {
 			device.LogicalDevice.renderPassCache[k].Destroy(device)
 		}
 		device.LogicalDevice.renderPassCache = make(map[string]*RenderPass)
-		for i := range device.Painter.preRuns {
-			if device.Painter.preRuns[i] != nil {
-				device.Painter.preRuns[i]()
+		for _, preRun := range device.Painter.closePreRuns() {
+			if preRun != nil {
+				preRun()
 			}
 		}
-		device.Painter.preRuns = make([]func(), 0)
 		device.Painter.caches = nil
 		for i := range device.Painter.combineCmds {
 			device.Painter.combineCmds[i].Destroy(device)
@@ -176,15 +169,24 @@ func (g *GPUApplicationInstance) Destroy() {
 		for i := range device.Painter.blitCmds {
 			device.Painter.blitCmds[i].Destroy(device)
 		}
+		device.Painter.destroyTargetBlitCommands(device)
+		device.destroyImageWriteRing()
+		device.destroyVirtualFeedback()
+		device.rvtRaster.destroy(device)
+		device.deformUploads.destroy(device)
 		device.singleTimeCommandPool.All(func(elm *CommandRecorder) {
 			if elm.buffer != vk.NullCommandBuffer {
 				elm.Destroy(device)
 			}
 		})
 		device.destroyGlobalUniforms()
-		device.Painter.DestroyDescriptorPools(device)
-		device.LogicalDevice.SwapChain.renderPass.Destroy(device)
+		swapRenderPass := device.LogicalDevice.SwapChain.renderPass
 		device.LogicalDevice.SwapChain.Destroy(device)
+		if swapRenderPass != nil {
+			swapRenderPass.Destroy(device)
+		}
+		device.LogicalDevice.bufferTrash.Purge()
+		device.Painter.DestroyDescriptorPools(device)
 		device.LogicalDevice.Destroy()
 	}
 	g.Surface.Destroy(g)
@@ -198,10 +200,14 @@ func (g *GPUApplicationInstance) SelectPhysicalDevice(method func(options []GPUP
 	if err != nil {
 		return err
 	}
-	if method == nil {
-		method = selectPhysicalDeviceDefaltMethod
+	if method != nil {
+		g.primaryDeviceIndex = method(devices)
+	} else {
+		g.primaryDeviceIndex, err = selectVulkanDevice(devices)
+		if err != nil {
+			return err
+		}
 	}
-	g.primaryDeviceIndex = method(devices)
 	if g.primaryDeviceIndex < 0 {
 		return errors.New("invalid primary physical device index: negative")
 	} else if g.primaryDeviceIndex >= len(devices) {

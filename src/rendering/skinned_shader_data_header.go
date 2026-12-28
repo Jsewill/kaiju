@@ -1,50 +1,22 @@
 /******************************************************************************/
 /* skinned_shader_data_header.go                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/matrix"
 	"unsafe"
+
+	"kaijuengine.com/matrix"
 )
 
 type SkinnedShaderDataHeader struct {
+	packed          skinUpload
 	bones           []BoneTransform
 	boneMap         map[int32]*BoneTransform
-	jointTransforms [MaxJoints]matrix.Mat4
+	jointTransforms []matrix.Mat4
 }
 
 type BoneTransform struct {
@@ -53,14 +25,45 @@ type BoneTransform struct {
 	Skin      matrix.Mat4
 }
 
+// WithSkinning lets a depth or picking pass use the surface's current pose
+// without changing its own vertex record, visibility or instance order.
+func WithSkinning(pass DrawInstance, skin *SkinnedShaderDataHeader) DrawInstance {
+	if pass == nil || skin == nil {
+		return pass
+	}
+	return &skinnedPassInstance{DrawInstance: pass, skin: skin}
+}
+
+type skinnedPassInstance struct {
+	DrawInstance
+	skin *SkinnedShaderDataHeader
+}
+
+func (d *skinnedPassInstance) SkinningHeader() *SkinnedShaderDataHeader { return d.skin }
+func (d *skinnedPassInstance) UpdateBoundData() bool                    { return d.skin.SkinUpdateNamedData() }
+func (d *skinnedPassInstance) InstanceBoundDataSize() int               { return d.skin.SkinNamedDataInstanceSize() }
+func (d *skinnedPassInstance) BoundDataPointer() unsafe.Pointer         { return d.skin.SkinNamedDataPointer() }
+
 func (h *SkinnedShaderDataHeader) HasBones() bool { return len(h.bones) > 0 }
 
+// SetSkinPalette supplies final world-space joint matrices for a draw with
+// externally sampled poses. A live skeleton owns its palette and cannot be
+// overwritten. Only the active prefix is visible to the shader.
+func (h *SkinnedShaderDataHeader) SetSkinPalette(world []matrix.Mat4) bool {
+	if h == nil || h.HasBones() {
+		return false
+	}
+	h.jointTransforms = append(h.jointTransforms[:0], world...)
+	return true
+}
+
 func (h *SkinnedShaderDataHeader) CreateBones(ids []int32) {
+	h.jointTransforms = make([]matrix.Mat4, len(ids))
 	for i := range h.jointTransforms {
 		h.jointTransforms[i].Reset()
 	}
 	h.bones = make([]BoneTransform, len(ids))
-	h.boneMap = make(map[int32]*BoneTransform)
+	h.boneMap = make(map[int32]*BoneTransform, len(ids))
 	for i := range ids {
 		h.bones[i].Id = ids[i]
 		h.boneMap[ids[i]] = &h.bones[i]
@@ -82,11 +85,11 @@ func (h *SkinnedShaderDataHeader) FindBone(id int32) *BoneTransform {
 }
 
 func (h *SkinnedShaderDataHeader) SkinNamedDataInstanceSize() int {
-	return int(unsafe.Sizeof(h.jointTransforms))
+	return len(h.jointTransforms) * mat4Size
 }
 
 func (h *SkinnedShaderDataHeader) SkinNamedDataPointer() unsafe.Pointer {
-	return unsafe.Pointer(&h.jointTransforms)
+	return h.packed.pointer(h.jointTransforms)
 }
 
 func (h *SkinnedShaderDataHeader) SkinUpdateNamedData() bool {

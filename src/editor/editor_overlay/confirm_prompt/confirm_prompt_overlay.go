@@ -1,54 +1,27 @@
 /******************************************************************************/
 /* confirm_prompt_overlay.go                                                  */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package confirm_prompt
 
 import (
+	"log/slog"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup"
 	"kaijuengine.com/engine/ui/markup/document"
+	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
 )
 
 type ConfirmPrompt struct {
 	doc    *document.Document
 	uiMan  ui.Manager
 	config Config
+	escape hid.KeyCallbackId
 }
 
 type Config struct {
@@ -58,6 +31,9 @@ type Config struct {
 	CancelText  string
 	OnConfirm   func()
 	OnCancel    func()
+	Items       []string
+	DiscardText string
+	OnDiscard   func()
 }
 
 func Show(host *engine.Host, config Config) (*ConfirmPrompt, error) {
@@ -69,20 +45,50 @@ func Show(host *engine.Host, config Config) (*ConfirmPrompt, error) {
 		ip.config, map[string]func(*document.Element){
 			"confirm": ip.confirm,
 			"cancel":  ip.cancel,
+			"discard": ip.discard,
 		})
 	if err != nil {
+		ip.uiMan.Shutdown()
 		return ip, err
+	}
+	if config.OnDiscard != nil {
+		ip.doc.EnableKeyboardNavigation()
+		cancel, _ := ip.doc.GetElementById("cancel")
+		ip.doc.FocusElement(cancel)
+		ip.escape = host.Window.Keyboard.AddKeyCallback(func(key int, state hid.KeyState) {
+			if key == hid.KeyboardKeyEscape && (state == hid.KeyStateDown || state == hid.KeyStatePressedAndReleased) {
+				host.RunNextFrame(func() { ip.cancel(nil) })
+			}
+		})
 	}
 	return ip, err
 }
 
 func (ip *ConfirmPrompt) Close() {
 	defer tracing.NewRegion("ConfirmPrompt.Close").End()
+	if ip.doc == nil {
+		return
+	}
+	if ip.config.OnDiscard != nil {
+		ip.uiMan.Host.Window.Keyboard.RemoveKeyCallback(ip.escape)
+	}
 	ip.doc.Destroy()
+	ip.doc = nil
+	ip.uiMan.Host.RunNextFrame(ip.uiMan.Shutdown)
+}
+
+func (ip *ConfirmPrompt) discard(*document.Element) {
+	if ip.doc != nil && ip.config.OnDiscard != nil {
+		ip.Close()
+		ip.config.OnDiscard()
+	}
 }
 
 func (ip *ConfirmPrompt) confirm(e *document.Element) {
 	defer tracing.NewRegion("ConfirmPrompt.confirm").End()
+	if ip.doc == nil {
+		return
+	}
 	ip.Close()
 	if ip.config.OnConfirm == nil {
 		slog.Error("the input prompt didn't have a OnConfirm set, nothing to do")
@@ -93,6 +99,9 @@ func (ip *ConfirmPrompt) confirm(e *document.Element) {
 
 func (ip *ConfirmPrompt) cancel(e *document.Element) {
 	defer tracing.NewRegion("ConfirmPrompt.cancel").End()
+	if ip.doc == nil {
+		return
+	}
 	ip.Close()
 	if ip.config.OnCancel != nil {
 		ip.config.OnCancel()

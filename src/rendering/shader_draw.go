@@ -1,61 +1,57 @@
 /******************************************************************************/
 /* shader_draw.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/klib"
+	"slices"
 	"sort"
 	"unsafe"
+
+	"kaijuengine.com/klib"
 )
 
 type ShaderDraw struct {
 	material         *Material
 	instanceGroups   []DrawInstanceGroup
 	pushConstantData unsafe.Pointer
+	occludersFirst   bool
 }
 
 func NewShaderDraw(material *Material) ShaderDraw {
 	return ShaderDraw{
 		material:       material,
 		instanceGroups: make([]DrawInstanceGroup, 0),
+		occludersFirst: material.depthWritingPBR() && material.renderPass.construction.currentDepth &&
+			material.Shader.data.Fragment == "pbr_opaque.frag.spv",
 	}
 }
 
 func (s *ShaderDraw) AddInstanceGroup(group DrawInstanceGroup) {
+	// Feed the current-frame pyramid solid geometry even when the scene
+	// interleaves large instance fields with terrain and architecture.
+	// The dedicated opaque material opts into reordering equal-depth ties.
+	// Insert once at registration, keeping both partitions in author order.
+	if s.occludersFirst {
+		i := len(s.instanceGroups)
+		for i > 0 && s.instanceGroups[i-1].sort > group.sort {
+			i--
+		}
+		if !group.shadowCaster && group.EffectiveLayer() == RenderLayerWorld && !group.currentDepthCandidate() {
+			for i > 0 {
+				prev := &s.instanceGroups[i-1]
+				if prev.sort != group.sort || prev.EffectiveLayer() != RenderLayerWorld || !prev.currentDepthCandidate() {
+					break
+				}
+				i--
+			}
+		}
+		s.instanceGroups = slices.Insert(s.instanceGroups, i, group)
+		return
+	}
 	s.instanceGroups = append(s.instanceGroups, group)
 	sort.Slice(s.instanceGroups, func(i, j int) bool {
 		return s.instanceGroups[i].sort < s.instanceGroups[j].sort

@@ -1,0 +1,48 @@
+#detailsArea { right: 0; width: var(--stage-details); border-left: 1px solid var(--line); }
+#detailsEmpty { padding: 8px; width: 100%; color: var(--subtle); }
+#motionPreview { width: 100%; height: 144px; object-fit: contain; }
+#detailsBody { width: 100%; height: calc(100% - var(--bar)); padding-bottom: 8px; overflow-y: auto; }
+.identity, .groupTitle, .dataControls, .dataActions, .entityLink { display: flex; align-items: center; }
+.identity, .dataTable, .dataBindingBlock, .groupRows, #boundEntityDataList, #shaderInstanceDataList, .dataActions { width: 100%; }
+.identity { padding: 0 6px; gap: 6px; height: 30px; }
+.identity .icon, .groupTitle .icon { color: var(--subtle); }
+#detailsName { flex: 1; font-size: 13px; font-weight: 600; }
+#detailsMultiSelect { color: var(--subtle); margin: 0 8px 4px; }
+#extensionRows { padding: 3px 8px; }
+.extensionTool { width: 100%; margin: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.propertyHeading { height: 23px; margin-top: 0; border-top: 1px solid var(--line); }
+.groupTitle { flex: 1; min-width: 0; height: 100%; gap: 4px; cursor: pointer; }
+.titleText { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.groupTitle:hover .icon { color: var(--hot); }
+.propertyRow { padding: 0 4px 0 9px; gap: 1px; color: var(--subtle); }
+.label { width: 64px; }
+.asset { flex: 1; min-width: 0; position: relative; height: var(--property-control); }
+.asset .icon { display: flex; align-items: center; position: absolute; height: 100%; left: 5px; top: 0; pointer-events: none; }
+.asset .arrow { left: calc(100% - 20px); }
+.asset .dataContentId { padding: 0 22px 0 25px; }
+.dataContentId, .dataEntityId {
+	width: 100%; cursor: pointer;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dataContentId:hover, .dataEntityId:hover { border-bottom: 1px solid var(--hot); }
+.dataEntityIdInvalid { color: var(--error); }
+.entityDataField > span { width: 32%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.entityDataField > div { flex: 1; min-width: 0; height: var(--property-control); }
+.entityLink { gap: 1px; }
+.entityLink .dataEntityId { flex: 1; min-width: 0; padding: 0 4px; }
+.colorField { width: 100%; gap: 6px; font-family: 'JetBrainsMono-Regular'; }
+.colorField span { user-select: text; }
+.dataActions { padding: 5px; gap: 4px; }
+.addEntityDataButton { flex: 1; }
+.dataActions .pasteIcon { width: 26px; border: 1px solid var(--edge); background-color: var(--header); }
+.propertyRow button.icon, .propertyHeading button.icon { width: 21px; height: 20px; }
+button.deleteButton:hover { color: var(--hot); }
+#entityDataSelectorOverlay { z-index: 80; }
+#entityDataSelectorWindow { width: 50%; height: 65%; }
+#entityDataSelectorHeader span { flex: 1; }
+#entityDataSearch { margin: 6px; width: calc(100% - 12px); }
+#entityDataList { width: 100%; height: calc(100% - var(--bar) - var(--control) - 12px); overflow-y: auto; }
+.entityDataListEntry { width: 100%; padding: 4px 8px; }
+.entityDataListEntry:hover { background-color: var(--hover); color: white; }
+
+.edVector input.invalidNumber { border: 1px solid var(--error); color: var(--error); }

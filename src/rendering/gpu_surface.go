@@ -1,49 +1,21 @@
 /******************************************************************************/
 /* gpu_surface.go                                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/platform/profiler/tracing"
 	"log/slog"
 	"unsafe"
+
+	"kaijuengine.com/platform/profiler/tracing"
 )
 
 type GPUSurface struct {
-	handle unsafe.Pointer
+	handle   unsafe.Pointer
+	revision uint64
 }
 
 func (g *GPUSurface) Create(instance *GPUInstance, window RenderingContainer) error {
@@ -54,5 +26,47 @@ func (g *GPUSurface) Create(instance *GPUInstance, window RenderingContainer) er
 
 func (g *GPUSurface) Destroy(inst *GPUApplicationInstance) {
 	defer tracing.NewRegion("GPUSurface.Destroy").End()
-	g.destroyImpl(inst)
+	if g.handle != nil {
+		g.destroyImpl(inst)
+		g.handle = nil
+	}
+}
+
+// RefreshWindowSurface reconciles a NativeActivity's replacement window
+// before acquiring an image. Android can reuse both the pointer and the
+// extent after a picker, so neither identifies a live presentation surface.
+func (inst *GPUApplicationInstance) RefreshWindowSurface(window RenderingContainer) bool {
+	native, ok := window.(interface{ NativeSurfaceRevision() uint64 })
+	if !ok {
+		return true
+	}
+	surface := &inst.Surface
+	revision := native.NativeSurfaceRevision()
+	if surface.revision != revision {
+		device := inst.PrimaryDevice()
+		ld := &device.LogicalDevice
+		ld.WaitIdle()
+		// A swapchain may only be handed to its own surface as oldSwapchain.
+		// Retain the render pass and clear color for the normal resize path.
+		old := ld.SwapChain.CopyAndReset()
+		device.presentation.invalidate()
+		if old.IsValid() {
+			old.Destroy(device)
+		}
+		if surface.handle != nil {
+			surface.Destroy(inst)
+		}
+		surface.revision = revision
+	}
+	if window.PlatformInstance() == nil {
+		return false
+	}
+	if surface.handle == nil {
+		if err := surface.Create(&inst.GPUInstance, window); err != nil {
+			slog.Error("could not restore window surface", "error", err)
+			return false
+		}
+		// ReadyFrame rebuilds the invalidated swapchain and its dependents.
+	}
+	return true
 }

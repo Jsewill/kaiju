@@ -1,48 +1,19 @@
 /******************************************************************************/
 /* tween_transform_entity_data.go                                             */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package engine_entity_data_tween_transform
 
 import (
+	"time"
+	"weak"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/encoding/pod"
 	"kaijuengine.com/engine/systems/tweening"
 	"kaijuengine.com/matrix"
-	"time"
-	"weak"
 )
 
 var bindingKey = ""
@@ -105,16 +76,16 @@ func BindingKey() string {
 }
 
 type TweenTransformEntityData struct {
-	Position    matrix.Vec3
-	Rotation    matrix.Vec3
-	Scale       matrix.Vec3
-	Repeat      Repeat
-	Easing      Easing
-	Time        float64
-	Delay       float64
-	RepeatDelay float64
-	RepeatCount int
-	IsAbsolute  bool
+	Position    matrix.Vec3 `tip:"Set the target world position or the offset added to the starting world position."`
+	Rotation    matrix.Vec3 `tip:"Set the target world rotation in degrees or the angles added to the starting rotation."`
+	Scale       matrix.Vec3 `tip:"Set the target world scale or the amount added to each starting scale component."`
+	Repeat      Repeat      `tip:"Play once, loop from the start or alternate forward and backward in ping-pong mode."`
+	Easing      Easing      `tip:"Choose how progress changes over time, controlling acceleration and deceleration."`
+	Time        float64     `tip:"Set the duration of one forward or backward pass in seconds."`
+	Delay       float64     `tip:"Wait this many seconds before each pass, including repeats."`
+	RepeatDelay float64     `tip:"Reserved for a separate repeat delay. Playback currently uses Delay before every pass."`
+	RepeatCount int         `tip:"Set the total loops or ping-pong round trips. Zero or a negative value repeats indefinitely in repeat modes."`
+	IsAbsolute  bool        `tip:"Use world targets directly. When off, add Position, Rotation and Scale to their starting world values."`
 }
 
 type tweenData struct {
@@ -157,9 +128,9 @@ func (d TweenTransformEntityData) Init(e *engine.Entity, host *engine.Host) {
 		if se == nil {
 			return
 		}
-		p := matrix.Vec3Lerp(tween.originalPosition, tween.targetPosition, tween.t)
-		r := matrix.Vec3Lerp(tween.originalRotation, tween.targetRotation, tween.t)
-		s := matrix.Vec3Lerp(tween.originalScale, tween.targetScale, tween.t)
+		p := matrix.Vec3Lerp(tween.originalPosition, tween.targetPosition, matrix.Float(tween.t))
+		r := matrix.Vec3Lerp(tween.originalRotation, tween.targetRotation, matrix.Float(tween.t))
+		s := matrix.Vec3Lerp(tween.originalScale, tween.targetScale, matrix.Float(tween.t))
 		se.Transform.SetWorldPosition(p)
 		se.Transform.SetWorldRotation(r)
 		se.Transform.SetWorldScale(s)

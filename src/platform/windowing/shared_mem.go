@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* shared_mem.go                                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package windowing
@@ -41,7 +11,7 @@ import "unsafe"
 type WindowEventType = uint8
 type WindowEventActivityType = uint32
 type WindowEventButtonType = uint32
-type WindowEventControllerConnectionType = uint32
+type WindowEventGamepadConnectionType = uint32
 type TouchActionState = int32
 type StylusActionState = int32
 
@@ -64,18 +34,18 @@ const (
 )
 
 const (
-	windowEventTypeSetHandle       = WindowEventType(1)
-	windowEventTypeActivity        = WindowEventType(2)
-	windowEventTypeMove            = WindowEventType(3)
-	windowEventTypeResize          = WindowEventType(4)
-	windowEventTypeMouseMove       = WindowEventType(5)
-	windowEventTypeMouseScroll     = WindowEventType(6)
-	windowEventTypeMouseButton     = WindowEventType(7)
-	windowEventTypeKeyboardButton  = WindowEventType(8)
-	windowEventTypeControllerState = WindowEventType(9)
-	windowEventTypeTouchState      = WindowEventType(10)
-	windowEventTypeStylusState     = WindowEventType(11)
-	windowEventTypeFatal           = WindowEventType(12)
+	windowEventTypeSetHandle      = WindowEventType(1)
+	windowEventTypeActivity       = WindowEventType(2)
+	windowEventTypeMove           = WindowEventType(3)
+	windowEventTypeResize         = WindowEventType(4)
+	windowEventTypeMouseMove      = WindowEventType(5)
+	windowEventTypeMouseScroll    = WindowEventType(6)
+	windowEventTypeMouseButton    = WindowEventType(7)
+	windowEventTypeKeyboardButton = WindowEventType(8)
+	windowEventTypeGamepadState   = WindowEventType(9)
+	windowEventTypeTouchState     = WindowEventType(10)
+	windowEventTypeStylusState    = WindowEventType(11)
+	windowEventTypeFatal          = WindowEventType(12)
 )
 
 const (
@@ -92,8 +62,8 @@ const (
 )
 
 const (
-	windowEventControllerConnectionTypeDisconnected = WindowEventControllerConnectionType(1)
-	windowEventControllerConnectionTypeConnected    = WindowEventControllerConnectionType(2)
+	windowEventGamepadConnectionTypeDisconnected = WindowEventGamepadConnectionType(1)
+	windowEventGamepadConnectionTypeConnected    = WindowEventGamepadConnectionType(2)
 )
 
 const (
@@ -160,12 +130,12 @@ type KeyboardButtonWindowEvent struct {
 	action   WindowEventButtonType
 }
 
-type ControllerStateWindowEvent struct {
-	controllerId   uint8
+type GamepadStateWindowEvent struct {
+	gamepadId      uint8
 	leftTrigger    uint8
 	rightTrigger   uint8
 	_              byte
-	connectionType WindowEventControllerConnectionType
+	connectionType WindowEventGamepadConnectionType
 	buttons        uint16
 	thumbLX        int16
 	thumbLY        int16
@@ -199,7 +169,7 @@ const evtUnionSize = max(
 	unsafe.Sizeof(MouseScrollWindowEvent{}),
 	unsafe.Sizeof(MouseButtonWindowEvent{}),
 	unsafe.Sizeof(KeyboardButtonWindowEvent{}),
-	unsafe.Sizeof(ControllerStateWindowEvent{}),
+	unsafe.Sizeof(GamepadStateWindowEvent{}),
 )
 
 func readType(head unsafe.Pointer) (WindowEventType, unsafe.Pointer) {
@@ -239,8 +209,8 @@ func asKeyboardButtonWindowEvent(data unsafe.Pointer) *KeyboardButtonWindowEvent
 	return (*KeyboardButtonWindowEvent)(data)
 }
 
-func asControllerStateWindowEvent(data unsafe.Pointer) *ControllerStateWindowEvent {
-	return (*ControllerStateWindowEvent)(data)
+func asGamepadStateWindowEvent(data unsafe.Pointer) *GamepadStateWindowEvent {
+	return (*GamepadStateWindowEvent)(data)
 }
 
 func asTouchStateWindowEvent(data unsafe.Pointer) *TouchStateWindowEvent {

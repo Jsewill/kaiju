@@ -1,0 +1,55 @@
+#stageViewMode {
+	display: flex; align-items: center; justify-content: center; gap: 5px;
+	width: 110px; height: 24px; border-radius: var(--radius); cursor: pointer;
+	background-color: var(--panel); border: 1px solid var(--edge); color: var(--text);
+	font-size: 12px; white-space: nowrap;
+}
+#stageViewMode span, .viewRow span { pointer-events: none; }
+#stageViewMode.active { background-color: var(--selected); color: white; border-color: var(--red); }
+#stageViewMode:hover { background-color: var(--hover); border-color: var(--edge); }
+#stageCompare.muted { color: #777F8C; }
+.viewMenu {
+	position: absolute; top: calc(var(--ed-menu-bar-height) + var(--bar)); right: calc(var(--stage-details) + 8px);
+	width: 246px; padding: 4px; z-index: 18;
+	color: var(--text); background-color: var(--header);
+	border: 1px solid var(--edge); border-radius: var(--radius);
+}
+.viewMenu.noDetails { right: 8px; }
+.viewRow, .viewHeading {
+	display: flex; align-items: center; width: 100%; gap: 9px; padding: 0 10px; height: 26px;
+}
+.viewHeading {
+	color: var(--subtle); font-size: 12px; font-weight: 600; justify-content: space-between;
+}
+#modeCamera { font-weight: normal; font-size: 11px; }
+.viewRow { cursor: pointer; border-radius: var(--radius); }
+.viewText { flex: 1; white-space: nowrap; }
+.viewRow .icon { width: 18px; color: var(--subtle); }
+.viewRow .marker { font-size: 18px; color: var(--subtle); }
+.viewRow:hover, .viewRow.focus { background-color: var(--hover); color: white; }
+.viewRow.chosen { background-color: var(--selected); color: white; }
+.viewRow.chosen .marker { color: var(--hot); }
+.viewSwitch {
+	display: flex; align-items: center; width: 26px; height: 14px; padding: 0 3px;
+	pointer-events: none; border-radius: 7px; background-color: var(--edge);
+}
+.viewKnob { width: 8px; height: 8px; pointer-events: none; border-radius: 4px; background-color: var(--text); }
+.viewRow.enabled .viewSwitch { background-color: var(--red); justify-content: flex-end; }
+.viewRow.enabled .viewKnob { background-color: white; }
+#viewMain-Reset, #viewMain-Geometry, #viewGeometry-Back, #viewGeometry-Original {
+	border-bottom: 1px solid var(--line); margin-bottom: 4px;
+}
+#viewMain-Reset { border-bottom: none; border-top: 1px solid var(--line); margin: 4px 0 0; color: var(--subtle); font-size: 12px; }
+#stageToolbar.compact .stageTitle { display: none; }
+@media (max-width: 1190px) {
+	#stageToolbar .stageTitle { display: none; }
+}
+@media (max-width: 940px) {
+	#stageToolbar { gap: 1px; padding: 0 2px; }
+	#stageToolbar button.icon { width: 24px; }
+	#stageViewMode { width: 98px; gap: 2px; }
+	#modeGlyph { display: none; }
+}
+@media (max-height: 540px) {
+	.viewRow, .viewHeading { height: 22px; }
+}

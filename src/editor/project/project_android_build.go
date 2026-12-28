@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* project_android_build.go                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package project
@@ -43,10 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"kaijuengine.com/editor/project/project_file_system"
-	"kaijuengine.com/engine/assets/content_archive"
-	"kaijuengine.com/platform/filesystem"
-	"kaijuengine.com/platform/profiler/tracing"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -55,13 +21,19 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"kaijuengine.com/editor/internal/gobuild"
+	"kaijuengine.com/editor/project/project_file_system"
+	"kaijuengine.com/engine/assets/content_archive"
+	"kaijuengine.com/platform/filesystem"
+	"kaijuengine.com/platform/profiler/tracing"
 )
 
 func (p *Project) BuildRunAndroid(reader content_archive.FileReader, ndkHome, javaHome string, tags []string) error {
 	if err := p.BuildAndroid(reader, ndkHome, javaHome, tags); err != nil {
 		return err
 	}
-	if err := p.deployAndroidAPK(ndkHome, tags); err != nil {
+	if err := p.DeployAndroidAPK(ndkHome, tags); err != nil {
 		return err
 	}
 	slog.Info("application has been deployed on the target Android device")
@@ -69,9 +41,40 @@ func (p *Project) BuildRunAndroid(reader content_archive.FileReader, ndkHome, ja
 }
 
 func (p *Project) BuildAndroid(reader content_archive.FileReader, ndkHome, javaHome string, tags []string) error {
+	return p.BuildAndroidTo(reader, ndkHome, javaHome, tags, "")
+}
+
+// BuildAndroidTo keeps Gradle's workspace in the project and exports only
+// the finished APKs when an output folder was selected.
+func (p *Project) BuildAndroidTo(reader content_archive.FileReader, ndkHome, javaHome string, tags []string, outputDir string) error {
 	defer tracing.NewRegion("Project.BuildAndroid").End()
+	p.buildMu.Lock()
+	defer p.buildMu.Unlock()
+	if ndkHome == "" {
+		return errors.New("the Android NDK folder path hasn't yet been setup in the editor settings")
+	}
 	sdkHome := filepath.Join(ndkHome, "../../")
-	if err := p.Package(reader); err != nil {
+	env, err := androidBuildEnvironment(sdkHome, ndkHome)
+	if err != nil {
+		return err
+	}
+	bindings, err := p.prepareBindings(tags, env)
+	if err != nil {
+		return err
+	}
+	archive := p.packagePath()
+	var tmp string
+	if outputDir != "" {
+		// Keep a previous desktop release's build/game.dat intact.
+		tmp, err = os.MkdirTemp(outputDir, ".kaiju-apk-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmp)
+		archive = filepath.Join(tmp, "game.dat")
+	}
+	target := archiveTarget{platform: "android", debugConsole: slices.Contains(tags, "debug")}
+	if err := p.packageTarget(reader, bindings, archive, target); err != nil {
 		return err
 	}
 	if err := p.copyAndroidProjectTemplate(); err != nil {
@@ -80,17 +83,44 @@ func (p *Project) BuildAndroid(reader content_archive.FileReader, ndkHome, javaH
 	if err := p.cleanKaijuAndroidLibrary(sdkHome, javaHome); err != nil {
 		return err
 	}
-	if err := p.buildKaijuAndroidLibrary(sdkHome, ndkHome, tags); err != nil {
+	if err := p.buildKaijuAndroidLibrary(env, tags); err != nil {
 		return err
 	}
-	if err := p.copyAndroidContentToAssets(); err != nil {
+	if err := p.copyAndroidContentToAssets(archive); err != nil {
 		return err
 	}
 	if err := p.buildAPK(sdkHome, javaHome, tags); err != nil {
 		return err
 	}
+	if outputDir != "" {
+		if err := exportAPKs(p.AndroidAPKFolder(tags), tmp, outputDir); err != nil {
+			return fmt.Errorf("export Android build: %w", err)
+		}
+	}
 	slog.Info("completed full Android build")
 	return nil
+}
+
+func exportAPKs(src, tmp, out string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".apk") {
+			continue
+		}
+		if err := filesystem.CopyFile(filepath.Join(src, name), filepath.Join(tmp, name)); err != nil {
+			return err
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return errors.New("no APK file found in " + src)
+	}
+	return publishBuildFiles(tmp, out, names, names)
 }
 
 func (p *Project) copyAndroidProjectTemplate() error {
@@ -167,36 +197,18 @@ func (p *Project) cleanKaijuAndroidLibrary(sdkHome, javaHome string) error {
 	return nil
 }
 
-func (p *Project) buildKaijuAndroidLibrary(sdkHome, ndkHome string, tags []string) error {
-	defer tracing.NewRegion("Project.buildKaijuAndroidLibrary").End()
-	if ndkHome == "" {
-		return errors.New("the NDK folder path hasn't yet been setup in the editor settings")
-	}
+func androidBuildEnvironment(sdkHome, ndkHome string) ([]string, error) {
 	if s, err := os.Stat(ndkHome); err != nil || !s.IsDir() {
-		return errors.New("the NDK folder specified in the editor settings is not valid")
+		return nil, errors.New("the NDK folder specified in the editor settings is not valid")
 	}
-	arch := "arm64-v8a"
 	plat := ""
 	switch runtime.GOOS {
 	case "windows":
 		plat = "windows-x86_64"
 	default:
-		return errors.New("the NDK platform for this platform hasn't yet been set, this requires an engine code edit")
+		return nil, errors.New("the NDK platform for this platform hasn't yet been set, this requires an engine code edit")
 	}
-	slog.Info("building Android native libraries")
-	androidPath := p.fileSystem.FullPath(project_file_system.ProjectBuildAndroidFolder)
-	outPath := filepath.Join(androidPath, "app/src/main/jniLibs/", arch)
-	args := []string{
-		"build",
-		"-buildmode=c-shared",
-	}
-	if len(tags) > 0 {
-		args = append(args, fmt.Sprintf("-tags=%s", strings.Join(tags, ",")))
-	}
-	args = append(args, "-o", filepath.Join(outPath, "/libkaiju_android.so"), ".")
-	cmd := exec.Command("go", args...)
-	env := os.Environ()
-	env = append(env,
+	return append(os.Environ(),
 		"CC="+filepath.Join(ndkHome, "toolchains/llvm/prebuilt", plat, "bin/aarch64-linux-android21-clang"),
 		"CXX="+filepath.Join(ndkHome, "toolchains/llvm/prebuilt", plat, "bin/aarch64-linux-android21-clang++"),
 		"AR="+filepath.Join(ndkHome, "toolchains/llvm/prebuilt", plat, "bin/llvm-ar"),
@@ -207,8 +219,26 @@ func (p *Project) buildKaijuAndroidLibrary(sdkHome, ndkHome string, tags []strin
 		"GOARCH=arm64",
 		"CGO_CFLAGS=-D__android__=1 -I"+ndkHome+"/sources/android/native_app_glue",
 		"CGO_LDFLAGS=-landroid",
-	)
-	cmd.Env = env
+	), nil
+}
+
+func (p *Project) buildKaijuAndroidLibrary(env, tags []string) error {
+	defer tracing.NewRegion("Project.buildKaijuAndroidLibrary").End()
+	arch := "arm64-v8a"
+	slog.Info("building Android native libraries")
+	androidPath := p.fileSystem.FullPath(project_file_system.ProjectBuildAndroidFolder)
+	outPath := filepath.Join(androidPath, "app/src/main/jniLibs/", arch)
+	args := []string{
+		"build",
+		"-buildmode=c-shared",
+	}
+	tags = gobuild.WithPrecision(tags)
+	if len(tags) > 0 {
+		args = append(args, fmt.Sprintf("-tags=%s", strings.Join(tags, ",")))
+	}
+	args = append(args, "-o", filepath.Join(outPath, "/libkaiju_android.so"), ".")
+	cmd := exec.Command("go", args...)
+	cmd.Env = p.buildEnvironment(env)
 	cmd.Dir = p.fileSystem.FullPath(project_file_system.ProjectCodeFolder)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -240,10 +270,9 @@ func (p *Project) buildKaijuAndroidLibrary(sdkHome, ndkHome string, tags []strin
 	return nil
 }
 
-func (p *Project) copyAndroidContentToAssets() error {
+func (p *Project) copyAndroidContentToAssets(from string) error {
 	defer tracing.NewRegion("Project.copyAndroidContentToAssets").End()
 	slog.Info("copying content to android assets")
-	from := p.packagePath()
 	toDir := filepath.Join(
 		p.fileSystem.FullPath(project_file_system.ProjectBuildAndroidFolder),
 		"app/src/main/assets")
@@ -322,29 +351,25 @@ func (p *Project) buildAPK(sdkHome, javaHome string, tags []string) error {
 		return err
 	}
 	slog.Info("Gradle build completed successfully")
-	outFolder := filepath.Join(cmd.Dir, "app/build/outputs/apk")
-	if slices.Contains(tags, "debug") {
-		outFolder = filepath.Join(outFolder, "debug")
-	} else {
-		outFolder = filepath.Join(outFolder, "release")
-	}
-	filesystem.OpenFileBrowserToFolder(outFolder)
 	return nil
 }
 
-func (p *Project) deployAndroidAPK(ndkHome string, tags []string) error {
+func (p *Project) AndroidAPKFolder(tags []string) string {
+	mode := "release"
+	if slices.Contains(tags, "debug") {
+		mode = "debug"
+	}
+	return filepath.Join(p.fileSystem.FullPath(project_file_system.ProjectBuildAndroidFolder),
+		"app/build/outputs/apk", mode)
+}
+
+// DeployAndroidAPK installs and starts an already built APK.
+func (p *Project) DeployAndroidAPK(ndkHome string, tags []string) error {
 	adb := filepath.Join(ndkHome, "../../platform-tools/adb")
 	if runtime.GOOS == "windows" {
 		adb += ".exe"
 	}
-	outFolder := filepath.Join(p.fileSystem.FullPath(
-		project_file_system.ProjectBuildAndroidFolder),
-		"app/build/outputs/apk")
-	if slices.Contains(tags, "debug") {
-		outFolder = filepath.Join(outFolder, "debug")
-	} else {
-		outFolder = filepath.Join(outFolder, "release")
-	}
+	outFolder := p.AndroidAPKFolder(tags)
 	apkPath := ""
 	entries, err := os.ReadDir(outFolder)
 	if err != nil {

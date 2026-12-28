@@ -1,68 +1,54 @@
 /******************************************************************************/
 /* css_background_image.go                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
 	"fmt"
+	"strings"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/rendering"
-	"regexp"
-	"strings"
+	"kaijuengine.com/rendering/textures"
 )
 
-func (p BackgroundImage) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
+func (p BackgroundImage) applyURL(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
 	if len(values) != 1 {
 		return fmt.Errorf("Expected exactly 1 value but got %d", len(values))
 	}
-	reg := regexp.MustCompile(`url\s{0,}\(\s{0,}"(.*?)"\s{0,}\)`)
-	if parts := reg.FindStringSubmatch(values[0].Str); len(parts) != 2 {
-		return fmt.Errorf("Expected exactly 1 url but got %d", len(parts)-1)
-	} else {
-		path := strings.TrimSpace(parts[1])
-		if tex, err := host.TextureCache().Texture(path, rendering.TextureFilterLinear); err != nil {
-			return err
-		} else {
-			panel.SetBackground(tex)
-			panel.SetColor(matrix.ColorWhite())
-			return nil
-		}
+	path, err := values[0].URL()
+	if err != nil {
+		return err
 	}
+	if path == "" {
+		return fmt.Errorf("background-image url is empty")
+	}
+	var tex *rendering.Texture
+	if strings.HasPrefix(path, "data:") {
+		tex, err = ui.CSSDataTexture(host, path)
+	} else {
+		tex, err = host.TextureCache().Texture(elm.AssetPath(path), textures.TextureFilterLinear)
+	}
+	if err != nil {
+		return err
+	}
+	panel.SetBackground(tex)
+	panel.SetColor(matrix.ColorWhite())
+	// A plain CSS background image is not a nine-patch: ensureBGExists arms
+	// an 8px default BorderLen for panel_bg-style panels, which would warp
+	// sprite sampling (the nine-slice remap spans the whole atlas).
+	// border-image-slice can re-arm it explicitly.
+	panel.Base().ShaderData().BorderLen = matrix.Vec2Zero()
+	// Standard CSS background semantics: the image starts at its natural
+	// size anchored at 0 0; background-size/background-position refine it.
+	// The atlas UV rect is then recomputed per frame (ShaderData.setSize2d).
+	panel.Base().ShaderData().SetCSSBackgroundImage()
+	return nil
 }

@@ -1,48 +1,21 @@
 /******************************************************************************/
 /* gpu_device_image_vulkan.go                                                 */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
 	"fmt"
-	"kaijuengine.com/platform/profiler/tracing"
-	vk "kaijuengine.com/rendering/vulkan"
-	"kaijuengine.com/rendering/vulkan_const"
 	"log/slog"
 	"unsafe"
+
+	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/gpu_types"
+	"kaijuengine.com/rendering/internal/texfilter"
+	vk "kaijuengine.com/rendering/vulkan"
+	"kaijuengine.com/rendering/vulkan_const"
 )
 
 var accessMaskPipelineStageFlagsDefault = uint32(vulkan_const.PipelineStageVertexShaderBit |
@@ -52,21 +25,21 @@ var accessMaskPipelineStageFlagsDefault = uint32(vulkan_const.PipelineStageVerte
 	vulkan_const.PipelineStageFragmentShaderBit |
 	vulkan_const.PipelineStageComputeShaderBit)
 
-func (g *GPUDevice) createImageImpl(id *TextureId, properties GPUMemoryPropertyFlags, req GPUImageCreateRequest) error {
+func (g *GPUDevice) createImageImpl(id *TextureId, properties gpu_types.MemoryPropertyFlags, req GPUImageCreateRequest) error {
 	defer tracing.NewRegion("GPUDevice.createImageImpl").End()
-	id.Layout.fromVulkan(vulkan_const.ImageLayoutUndefined)
+	id.Layout.FromVulkan(vulkan_const.ImageLayoutUndefined)
 	info := vk.ImageCreateInfo{
 		SType:         vulkan_const.StructureTypeImageCreateInfo,
 		InitialLayout: vulkan_const.ImageLayoutUndefined,
 		SharingMode:   vulkan_const.SharingModeExclusive,
-		Flags:         req.Flags.toVulkan(),
-		ImageType:     req.ImageType.toVulkan(),
-		Format:        req.Format.toVulkan(),
+		Flags:         req.Flags.ToVulkan(),
+		ImageType:     req.ImageType.ToVulkan(),
+		Format:        req.Format.ToVulkan(),
 		MipLevels:     req.MipLevels,
 		ArrayLayers:   req.ArrayLayers,
-		Samples:       vulkan_const.SampleCountFlagBits(req.Samples.toVulkan()),
-		Tiling:        req.Tiling.toVulkan(),
-		Usage:         req.Usage.toVulkan(),
+		Samples:       vulkan_const.SampleCountFlagBits(req.Samples.ToVulkan()),
+		Tiling:        req.Tiling.ToVulkan(),
+		Usage:         req.Usage.ToVulkan(),
 		Extent: vk.Extent3D{
 			Width:  uint32(req.Extent.Width()),
 			Height: uint32(req.Extent.Height()),
@@ -74,13 +47,13 @@ func (g *GPUDevice) createImageImpl(id *TextureId, properties GPUMemoryPropertyF
 		},
 	}
 	var image vk.Image
-	res := vk.CreateImage(vk.Device(g.LogicalDevice.handle), &info, nil, &image)
+	res := vk.CreateImage(vk.Device(g.LogicalDevice.Handle), &info, nil, &image)
 	if res != vulkan_const.Success {
 		slog.Error("Failed to create image", "code", res)
 		return fmt.Errorf("failed to create image: %d", res)
 	}
-	id.Image.handle = unsafe.Pointer(image)
-	g.LogicalDevice.dbg.track(id.Image.handle)
+	id.Image.Handle = unsafe.Pointer(image)
+	g.LogicalDevice.dbg.track(id.Image.Handle)
 	memRequirements := g.LogicalDevice.ImageMemoryRequirements(id.Image)
 	aInfo := vk.MemoryAllocateInfo{
 		SType:          vulkan_const.StructureTypeMemoryAllocateInfo,
@@ -93,36 +66,72 @@ func (g *GPUDevice) createImageImpl(id *TextureId, properties GPUMemoryPropertyF
 	}
 	aInfo.MemoryTypeIndex = uint32(memType)
 	var tidMemory vk.DeviceMemory
-	if vk.AllocateMemory(vk.Device(g.LogicalDevice.handle), &aInfo, nil, &tidMemory) != vulkan_const.Success {
+	if vk.AllocateMemory(vk.Device(g.LogicalDevice.Handle), &aInfo, nil, &tidMemory) != vulkan_const.Success {
 		slog.Error("Failed to allocate image memory")
 		return fmt.Errorf("failed to allocate image memory")
 	}
 	g.LogicalDevice.dbg.track(unsafe.Pointer(tidMemory))
 
-	id.Memory.handle = unsafe.Pointer(tidMemory)
-	vk.BindImageMemory(vk.Device(g.LogicalDevice.handle),
-		vk.Image(id.Image.handle), vk.DeviceMemory(id.Memory.handle), 0)
+	id.Memory.Handle = unsafe.Pointer(tidMemory)
+	if res := vk.BindImageMemory(vk.Device(g.LogicalDevice.Handle),
+		vk.Image(id.Image.Handle), vk.DeviceMemory(id.Memory.Handle), 0); res != vulkan_const.Success {
+		g.LogicalDevice.freeTextureImpl(id)
+		return fmt.Errorf("failed to bind image memory: %d", res)
+	}
 	id.Access = 0
-	id.Format.fromVulkan(info.Format)
+	id.Format.FromVulkan(info.Format)
 	id.Width = int(info.Extent.Width)
 	id.Height = int(info.Extent.Height)
 	id.LayerCount = 1
 	id.MipLevels = info.MipLevels
-	id.Samples.fromVulkan(vk.SampleCountFlags(info.Samples))
+	id.Samples.FromVulkan(vk.SampleCountFlags(info.Samples))
 	return nil
 }
 
-func (g *GPUDevice) createTextureSamplerImpl(mipLevels uint32, filter GPUFilter) (GPUSampler, error) {
-	defer tracing.NewRegion("GPULogicalDevice.createTextureSamplerImpl").End()
-	var sampler GPUSampler
+type profileSamplerKey struct {
+	mips, limit uint32
+}
+
+// The render thread shares immutable samplers across materials. Never replace
+// a texture's sampler while another view or in-flight descriptor uses it.
+func (g *GPUDevice) materialSampler(t *Texture, profile int) gpu_types.Sampler {
+	if profile == 0 || !t.profileFilter {
+		return t.Sampler
+	}
+	limit := texfilter.Resolve(profile)
+	if limit == texfilter.MaxAnisotropy() {
+		return t.Sampler
+	}
+	key := profileSamplerKey{t.MipLevels, limit}
+	cache := g.LogicalDevice.profileSamplers
+	s, found := cache[key]
+	if !found {
+		if cache == nil {
+			cache = make(map[profileSamplerKey]gpu_types.Sampler)
+			g.LogicalDevice.profileSamplers = cache
+		}
+		var err error
+		s, err = g.createTextureSamplerImpl(key.mips, gpu_types.FilterLinear, key.limit)
+		if err != nil {
+			slog.Warn("Using original texture sampler for this profile", "limit", limit, "error", err)
+		}
+		cache[key] = s
+	}
+	if !s.IsValid() {
+		return t.Sampler
+	}
+	return s
+}
+
+func textureSamplerInfo(mipLevels uint32, filter gpu_types.Filter, deviceMax float32, limit uint32) vk.SamplerCreateInfo {
 	samplerInfo := vk.SamplerCreateInfo{
 		SType:                   vulkan_const.StructureTypeSamplerCreateInfo,
-		MagFilter:               filter.toVulkan(),
-		MinFilter:               filter.toVulkan(),
+		MagFilter:               filter.ToVulkan(),
+		MinFilter:               filter.ToVulkan(),
 		AddressModeU:            vulkan_const.SamplerAddressModeRepeat,
 		AddressModeV:            vulkan_const.SamplerAddressModeRepeat,
 		AddressModeW:            vulkan_const.SamplerAddressModeRepeat,
-		MaxAnisotropy:           g.PhysicalDevice.Properties.Limits.MaxSamplerAnisotropy,
+		MaxAnisotropy:           deviceMax,
 		BorderColor:             vulkan_const.BorderColorIntOpaqueBlack,
 		UnnormalizedCoordinates: vulkan_const.False,
 		CompareEnable:           vulkan_const.False,
@@ -132,27 +141,57 @@ func (g *GPUDevice) createTextureSamplerImpl(mipLevels uint32, filter GPUFilter)
 		MaxLod:                  float32(mipLevels + 1),
 	}
 	switch filter {
-	case GPUFilterNearest:
+	case gpu_types.FilterNearest:
 		samplerInfo.MipmapMode = vulkan_const.SamplerMipmapModeNearest
 		samplerInfo.AnisotropyEnable = vulkan_const.False
-	case GPUFilterCubicImg:
+	case gpu_types.FilterCubicImg:
 		fallthrough
-	case GPUFilterLinear:
+	case gpu_types.FilterLinear:
 		samplerInfo.MipmapMode = vulkan_const.SamplerMipmapModeLinear
 		samplerInfo.AnisotropyEnable = vulkan_const.True
+		if mipLevels > 1 && limit != 0 {
+			samplerInfo.MaxAnisotropy = min(deviceMax, float32(limit))
+			if limit == 1 {
+				samplerInfo.AnisotropyEnable = vulkan_const.False
+			}
+		}
 	}
+	return samplerInfo
+}
+
+func (g *GPUDevice) createTextureSamplerImpl(mipLevels uint32, filter gpu_types.Filter, limit uint32) (gpu_types.Sampler, error) {
+	defer tracing.NewRegion("GPULogicalDevice.createTextureSamplerImpl").End()
+	var sampler gpu_types.Sampler
+	samplerInfo := textureSamplerInfo(mipLevels, filter, g.PhysicalDevice.Properties.Limits.MaxSamplerAnisotropy, limit)
 	var localSampler vk.Sampler
-	res := vk.CreateSampler(vk.Device(g.LogicalDevice.handle), &samplerInfo, nil, &localSampler)
+	res := vk.CreateSampler(vk.Device(g.LogicalDevice.Handle), &samplerInfo, nil, &localSampler)
 	if res != vulkan_const.Success {
 		slog.Error("Failed to create texture sampler")
 		return sampler, fmt.Errorf("failed to create texture sampler: %d", res)
 	}
-	sampler.handle = unsafe.Pointer(localSampler)
+	sampler.Handle = unsafe.Pointer(localSampler)
 	g.LogicalDevice.dbg.track(unsafe.Pointer(localSampler))
 	return sampler, nil
 }
 
-func (g *GPUDevice) transitionImageLayoutImpl(vt *TextureId, newLayout GPUImageLayout, aspectMask GPUImageAspectFlags, newAccess GPUAccessFlags, cmd *CommandRecorder) {
+func imageBarrierSource(vt *TextureId, next gpu_types.ImageLayout) (gpu_types.AccessFlags, gpu_types.PipelineStageFlags) {
+	// Presentation and discarded contents have no prior device access to flush.
+	switch vt.Layout {
+	case gpu_types.ImageLayoutPresentSrc:
+		return 0, gpu_types.PipelineStageColorAttachmentOutputBit
+	case gpu_types.ImageLayoutUndefined:
+		// A newly acquired swapchain image starts undefined. Its first
+		// transition must still be ordered after the acquire semaphore wait.
+		if next == gpu_types.ImageLayoutTransferDstOptimal {
+			return 0, gpu_types.PipelineStageTransferBit
+		}
+		return 0, gpu_types.PipelineStageTopOfPipeBit
+	default:
+		return vt.Access, makeAccessMaskPipelineStageFlags(vt.Access)
+	}
+}
+
+func (g *GPUDevice) transitionImageLayoutImpl(vt *TextureId, newLayout gpu_types.ImageLayout, aspectMask gpu_types.ImageAspectFlags, newAccess gpu_types.AccessFlags, cmd *CommandRecorder) {
 	defer tracing.NewRegion("GPUDevice.transitionImageLayoutImpl").End()
 	if vt.Layout == newLayout {
 		return
@@ -160,75 +199,88 @@ func (g *GPUDevice) transitionImageLayoutImpl(vt *TextureId, newLayout GPUImageL
 	// Note that in larger applications, we could batch together pipeline
 	// barriers for better performance!
 	if aspectMask == 0 {
-		if newLayout == GPUImageLayoutDepthStencilAttachmentOptimal {
-			aspectMask = GPUImageAspectDepthBit
-			if vt.Format == GPUFormatD32SfloatS8Uint || vt.Format == GPUFormatD24UnormS8Uint {
-				aspectMask |= GPUImageAspectStencilBit
-			}
+		if newLayout == gpu_types.ImageLayoutDepthStencilAttachmentOptimal {
+			aspectMask = gpu_types.ImageAspectDepthBit
 		} else {
-			aspectMask = GPUImageAspectColorBit
+			aspectMask = gpu_types.ImageAspectColorBit
 		}
+	}
+	// A combined depth/stencil image must transition BOTH aspects together
+	// (separateDepthStencilLayouts is not enabled). This must hold for every
+	// caller, not just the aspectMask==0 auto-detect: render-pass attachment
+	// transitions pass GPUImageAspectDepthBit explicitly, and if the stencil
+	// aspect is left in VK_IMAGE_LAYOUT_UNDEFINED, any later use of the image is
+	// undefined behavior — which MoltenVK turns into a GPU fault (the resize
+	// crash). VUID-VkImageMemoryBarrier-image-03320 / VUID-vkCmdDraw-None-09600.
+	if aspectMask&gpu_types.ImageAspectDepthBit != 0 && formatHasStencil(vt.Format) {
+		aspectMask |= gpu_types.ImageAspectStencilBit
 	}
 	commandBuffer := cmd
 	if cmd == nil {
 		commandBuffer = g.beginSingleTimeCommands()
 		defer g.endSingleTimeCommands(commandBuffer)
 	}
-	barrier := vk.ImageMemoryBarrier{
+	srcAccess, sourceStage := imageBarrierSource(vt, newLayout)
+	commandBuffer.imageBarrier = vk.ImageMemoryBarrier{
 		SType:               vulkan_const.StructureTypeImageMemoryBarrier,
-		OldLayout:           vt.Layout.toVulkan(),
-		NewLayout:           newLayout.toVulkan(),
+		OldLayout:           vt.Layout.ToVulkan(),
+		NewLayout:           newLayout.ToVulkan(),
 		SrcQueueFamilyIndex: vulkan_const.QueueFamilyIgnored,
 		DstQueueFamilyIndex: vulkan_const.QueueFamilyIgnored,
-		Image:               vk.Image(vt.Image.handle),
+		Image:               vk.Image(vt.Image.Handle),
 		SubresourceRange: vk.ImageSubresourceRange{
-			AspectMask:     aspectMask.toVulkan(),
+			AspectMask:     aspectMask.ToVulkan(),
 			BaseMipLevel:   0,
 			LevelCount:     vt.MipLevels,
 			BaseArrayLayer: 0,
 			LayerCount:     uint32(vt.LayerCount),
 		},
-		SrcAccessMask: vt.Access.toVulkan(),
-		DstAccessMask: newAccess.toVulkan(),
+		SrcAccessMask: srcAccess.ToVulkan(),
+		DstAccessMask: newAccess.ToVulkan(),
 	}
-	sourceStage := makeAccessMaskPipelineStageFlags(vt.Access)
 	destinationStage := makeAccessMaskPipelineStageFlags(newAccess)
-	vk.CmdPipelineBarrier(commandBuffer.buffer, vk.PipelineStageFlags(sourceStage), vk.PipelineStageFlags(destinationStage), 0, 0, nil, 0, nil, 1, &barrier)
+	vk.CmdPipelineBarrier(commandBuffer.buffer, vk.PipelineStageFlags(sourceStage), vk.PipelineStageFlags(destinationStage), 0, 0, nil, 0, nil, 1, &commandBuffer.imageBarrier)
 	vt.Layout = newLayout
 	vt.Access = newAccess
 }
 
-func (g *GPUDevice) copyBufferToImageImpl(buffer GPUBuffer, image GPUImage, width, height uint32, layerCount int) {
+func (g *GPUDevice) copyBufferToImageImpl(buffer gpu_types.Buffer, image gpu_types.Image, width, height uint32, layerCount int) {
 	defer tracing.NewRegion("Vulkan.copyBufferToImageImpl").End()
 	cmd := g.beginSingleTimeCommands()
 	defer g.endSingleTimeCommands(cmd)
-	offset := vk.DeviceSize(0)
-	for i := range layerCount {
-		region := vk.BufferImageCopy{}
-		region.BufferOffset = offset
-		region.BufferRowLength = 0
-		region.BufferImageHeight = 0
-		region.ImageSubresource.AspectMask = vk.ImageAspectFlags(vulkan_const.ImageAspectColorBit)
-		region.ImageSubresource.MipLevel = 0
-		region.ImageSubresource.BaseArrayLayer = uint32(i)
-		region.ImageSubresource.LayerCount = 1
-		region.ImageOffset = vk.Offset3D{X: 0, Y: 0, Z: 0}
-		region.ImageExtent = vk.Extent3D{Width: width, Height: height, Depth: 1}
-		vk.CmdCopyBufferToImage(cmd.buffer, vk.Buffer(buffer.handle), vk.Image(image.handle),
-			vulkan_const.ImageLayoutTransferDstOptimal, 1, &region)
-		offset += vk.DeviceSize(width * height * bytesInPixel)
-	}
+	g.copyBufferToImageWithCommand(cmd, buffer, image, width, height, layerCount)
 }
 
-func (g *GPUDevice) writeBufferToImageRegionImpl(image GPUImage, requests []GPUImageWriteRequest) error {
+func (g *GPUDevice) copyBufferToImageWithCommand(cmd *CommandRecorder, buffer gpu_types.Buffer, image gpu_types.Image, width, height uint32, layerCount int) {
+	defer tracing.NewRegion("Vulkan.copyBufferToImageWithCommand").End()
+	if layerCount <= 0 {
+		return
+	}
+	// The staging buffer is tightly packed. Let Vulkan derive layer strides
+	// from the destination format, including narrow and floating-point texels.
+	region := vk.BufferImageCopy{
+		ImageSubresource: vk.ImageSubresourceLayers{
+			AspectMask: vk.ImageAspectFlags(vulkan_const.ImageAspectColorBit),
+			LayerCount: uint32(layerCount),
+		},
+		ImageExtent: vk.Extent3D{Width: width, Height: height, Depth: 1},
+	}
+	vk.CmdCopyBufferToImage(cmd.buffer, vk.Buffer(buffer.Handle), vk.Image(image.Handle),
+		vulkan_const.ImageLayoutTransferDstOptimal, 1, &region)
+}
+
+func (g *GPUDevice) writeBufferToImageRegionImpl(image gpu_types.Image, requests []GPUImageWriteRequest) error {
 	defer tracing.NewRegion("Vulkan.writeBufferToImageRegion").End()
+	if len(requests) == 0 {
+		return nil
+	}
 	// TODO:  Might need to match up the color here...
 	memLen := uintptr(0)
 	for i := range requests {
 		memLen += uintptr(requests[i].Region.Width()) * uintptr(requests[i].Region.Height()) * BytesInPixel
 	}
 	stagingBuffer, stagingBufferMemory, err := g.CreateBuffer(memLen,
-		GPUBufferUsageTransferSrcBit, GPUMemoryPropertyHostVisibleBit|GPUMemoryPropertyHostCoherentBit)
+		gpu_types.BufferUsageTransferSrcBit, gpu_types.MemoryPropertyHostVisibleBit|gpu_types.MemoryPropertyHostCoherentBit)
 	if err != nil {
 		return err
 	}
@@ -248,9 +300,10 @@ func (g *GPUDevice) writeBufferToImageRegionImpl(image GPUImage, requests []GPUI
 	cmd := g.beginSingleTimeCommands()
 	defer g.endSingleTimeCommands(cmd)
 	regions := make([]vk.BufferImageCopy, len(requests))
+	regionOffset := vk.DeviceSize(0)
 	for i := range requests {
 		regions[i] = vk.BufferImageCopy{
-			BufferOffset:      0,
+			BufferOffset:      regionOffset,
 			BufferRowLength:   0,
 			BufferImageHeight: 0,
 			ImageSubresource: vk.ImageSubresourceLayers{
@@ -270,59 +323,60 @@ func (g *GPUDevice) writeBufferToImageRegionImpl(image GPUImage, requests []GPUI
 				Depth:  1,
 			},
 		}
+		regionOffset += vk.DeviceSize(requests[i].Region.Width()) * vk.DeviceSize(requests[i].Region.Height()) * vk.DeviceSize(BytesInPixel)
 	}
-	vk.CmdCopyBufferToImage(cmd.buffer, vk.Buffer(stagingBuffer.handle), vk.Image(image.handle),
+	vk.CmdCopyBufferToImage(cmd.buffer, vk.Buffer(stagingBuffer.Handle), vk.Image(image.Handle),
 		vulkan_const.ImageLayoutTransferDstOptimal, uint32(len(regions)), &regions[0])
 	// TODO:  Generate mips?
 	return nil
 }
 
-func makeAccessMaskPipelineStageFlags(access GPUAccessFlags) GPUPipelineStageFlags {
+func makeAccessMaskPipelineStageFlags(access gpu_types.AccessFlags) gpu_types.PipelineStageFlags {
 	defer tracing.NewRegion("rendering.makeAccessMaskPipelineStageFlags").End()
 	if access == 0 {
-		return GPUPipelineStageTopOfPipeBit
+		return gpu_types.PipelineStageTopOfPipeBit
 	}
 	accessPipes := []uint32{
-		uint32(GPUAccessIndirectCommandReadBit),
-		uint32(GPUPipelineStageDrawIndirectBit),
-		uint32(GPUAccessIndexReadBit),
-		uint32(GPUPipelineStageVertexInputBit),
-		uint32(GPUAccessVertexAttributeReadBit),
-		uint32(GPUPipelineStageVertexInputBit),
-		uint32(GPUAccessUniformReadBit),
+		uint32(gpu_types.AccessIndirectCommandReadBit),
+		uint32(gpu_types.PipelineStageDrawIndirectBit),
+		uint32(gpu_types.AccessIndexReadBit),
+		uint32(gpu_types.PipelineStageVertexInputBit),
+		uint32(gpu_types.AccessVertexAttributeReadBit),
+		uint32(gpu_types.PipelineStageVertexInputBit),
+		uint32(gpu_types.AccessUniformReadBit),
 		accessMaskPipelineStageFlagsDefault,
-		uint32(GPUAccessInputAttachmentReadBit),
-		uint32(GPUPipelineStageFragmentShaderBit),
-		uint32(GPUAccessShaderReadBit),
+		uint32(gpu_types.AccessInputAttachmentReadBit),
+		uint32(gpu_types.PipelineStageFragmentShaderBit),
+		uint32(gpu_types.AccessShaderReadBit),
 		accessMaskPipelineStageFlagsDefault,
-		uint32(GPUAccessShaderWriteBit),
+		uint32(gpu_types.AccessShaderWriteBit),
 		accessMaskPipelineStageFlagsDefault,
-		uint32(GPUAccessColorAttachmentReadBit),
-		uint32(GPUPipelineStageColorAttachmentOutputBit),
-		uint32(GPUAccessColorAttachmentReadNoncoherentBit),
-		uint32(GPUPipelineStageColorAttachmentOutputBit),
-		uint32(GPUAccessColorAttachmentWriteBit),
-		uint32(GPUPipelineStageColorAttachmentOutputBit),
-		uint32(GPUAccessDepthStencilAttachmentReadBit),
-		uint32(GPUPipelineStageEarlyFragmentTestsBit | GPUPipelineStageLateFragmentTestsBit),
-		uint32(GPUAccessDepthStencilAttachmentWriteBit),
-		uint32(GPUPipelineStageEarlyFragmentTestsBit | GPUPipelineStageLateFragmentTestsBit),
-		uint32(GPUAccessTransferReadBit),
-		uint32(GPUPipelineStageTransferBit),
-		uint32(GPUAccessTransferWriteBit),
-		uint32(GPUPipelineStageTransferBit),
-		uint32(GPUAccessHostReadBit),
-		uint32(GPUPipelineStageHostBit),
-		uint32(GPUAccessHostWriteBit),
-		uint32(GPUPipelineStageHostBit),
-		uint32(GPUAccessMemoryReadBit),
+		uint32(gpu_types.AccessColorAttachmentReadBit),
+		uint32(gpu_types.PipelineStageColorAttachmentOutputBit),
+		uint32(gpu_types.AccessColorAttachmentReadNoncoherentBit),
+		uint32(gpu_types.PipelineStageColorAttachmentOutputBit),
+		uint32(gpu_types.AccessColorAttachmentWriteBit),
+		uint32(gpu_types.PipelineStageColorAttachmentOutputBit),
+		uint32(gpu_types.AccessDepthStencilAttachmentReadBit),
+		uint32(gpu_types.PipelineStageEarlyFragmentTestsBit | gpu_types.PipelineStageLateFragmentTestsBit),
+		uint32(gpu_types.AccessDepthStencilAttachmentWriteBit),
+		uint32(gpu_types.PipelineStageEarlyFragmentTestsBit | gpu_types.PipelineStageLateFragmentTestsBit),
+		uint32(gpu_types.AccessTransferReadBit),
+		uint32(gpu_types.PipelineStageTransferBit),
+		uint32(gpu_types.AccessTransferWriteBit),
+		uint32(gpu_types.PipelineStageTransferBit),
+		uint32(gpu_types.AccessHostReadBit),
+		uint32(gpu_types.PipelineStageHostBit),
+		uint32(gpu_types.AccessHostWriteBit),
+		uint32(gpu_types.PipelineStageHostBit),
+		uint32(gpu_types.AccessMemoryReadBit),
 		0,
-		uint32(GPUAccessMemoryWriteBit),
+		uint32(gpu_types.AccessMemoryWriteBit),
 		0,
-		uint32(GPUAccessCommandProcessReadBitNvx),
-		uint32(GPUPipelineStageCommandProcessBitNvx),
-		uint32(GPUAccessCommandProcessWriteBitNvx),
-		uint32(GPUPipelineStageCommandProcessBitNvx),
+		uint32(gpu_types.AccessCommandProcessReadBitNvx),
+		uint32(gpu_types.PipelineStageCommandProcessBitNvx),
+		uint32(gpu_types.AccessCommandProcessWriteBitNvx),
+		uint32(gpu_types.PipelineStageCommandProcessBitNvx),
 	}
 	pipes := uint32(0)
 	for i := uint32(0); i < uint32(len(accessPipes)); i += 2 {
@@ -333,5 +387,5 @@ func makeAccessMaskPipelineStageFlags(access GPUAccessFlags) GPUPipelineStageFla
 	if pipes == 0 {
 		panic("invalid access flags")
 	}
-	return GPUPipelineStageFlags(pipes)
+	return gpu_types.PipelineStageFlags(pipes)
 }

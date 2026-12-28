@@ -1,66 +1,37 @@
 /******************************************************************************/
 /* css_border.go                                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
-	"errors"
+	"fmt"
+	"kaijuengine.com/matrix"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/helpers"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
-	"kaijuengine.com/platform/windowing"
-	"strings"
 )
 
-var borderSizes = map[string]float32{
-	"medium": 2,
-	"thin":   1,
-	"thick":  4,
-}
+// Panel border vectors use left, top, right, bottom order.
+const (
+	borderLeft = iota
+	borderTop
+	borderRight
+	borderBottom
+)
 
-func borderSizeFromStr(str string, window *windowing.Window, fallback float32) float32 {
-	if val, ok := borderSizes[str]; ok {
-		return val
-	} else if strings.HasSuffix(str, "px") {
-		return helpers.NumFromLength(str, window)
-	} else {
-		return fallback
+func borderSize(v style.Value, elm *document.Element, host *engine.Host, fallback float32) float32 {
+	l, err := v.BorderWidthLength()
+	if err == nil {
+		if n, err := l.Resolve(cssLengthContext(elm, host, 0)); err == nil && (n >= 0 || v.IsFunction()) {
+			return max(0, n)
+		}
 	}
+	return fallback
 }
 
 var borderStyleMap = map[string]ui.BorderStyle{
@@ -76,66 +47,94 @@ var borderStyleMap = map[string]ui.BorderStyle{
 	"outset": ui.BorderStyleOutset,
 }
 
-func borderStyleFromStr(str string, lrtb int, elm *document.Element) (ui.BorderStyle, bool) {
-	if val, ok := borderStyleMap[str]; ok {
-		return val, true
-	} else if str == "initial" {
-		// TODO:  Based on tag
+func borderStyleFromStr(str string, side int, elm *document.Element) (ui.BorderStyle, bool) {
+	switch str {
+	case "initial", "unset":
 		return ui.BorderStyleNone, true
-	} else if str == "inherit" && elm.Parent.Value() != nil {
-		return elm.Parent.Value().UI.ToPanel().BorderStyle()[lrtb], true
-	} else {
-		return ui.BorderStyleNone, false
+	case "inherit":
+		if parent := elm.Parent.Value(); parent != nil && parent.UIPanel != nil {
+			return parent.UIPanel.BorderStyle()[side], true
+		}
+		return ui.BorderStyleNone, true
 	}
+	line, ok := borderStyleMap[str]
+	return line, ok
 }
 
-func (Border) Preprocess(values []rules.PropertyValue, rules []rules.Rule) ([]rules.PropertyValue, []rules.Rule) {
-	// TODO:  The border args contain things like width, style, color
-	//switch len(values) {
-	//case 1:
-	//	for i := range 3 {
-	//		values = append(values, values[i])
-	//	}
-	//case 2:
-	//	values = append(values, values[0])
-	//	values = append(values, values[1])
-	//case 3:
-	//	values = append(values, values[1])
-	//}
-	//for i := 1; i < len(rules); i++ {
-	//	removeRule := false
-	//	switch rules[i].Property {
-	//	case "border-top":
-	//		values[0] = rules[i].Values[0]
-	//		removeRule = true
-	//	case "border-right":
-	//		values[1] = rules[i].Values[0]
-	//		removeRule = true
-	//	case "border-bottom":
-	//		values[2] = rules[i].Values[0]
-	//		removeRule = true
-	//	case "border-left":
-	//		values[3] = rules[i].Values[0]
-	//		removeRule = true
-	//	}
-	//	if removeRule {
-	//		rules = slices.Delete(rules, i, i+1)
-	//		i--
-	//	}
-	//}
-	return values, rules
+func setBorderStyle(panel *ui.Panel, elm *document.Element, v style.Values, side int) error {
+	line, ok := borderStyleFromStr(v.Keyword(), side, elm)
+	if !ok {
+		return fmt.Errorf("invalid border style %q", v.CSS())
+	}
+	sides := panel.BorderStyle()
+	sides[side] = line
+	panel.SetBorderStyle(sides[0], sides[1], sides[2], sides[3])
+	return nil
 }
 
-// border-width border-style border-color|initial|inherit
-func (Border) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
-	if len(values) == 0 || len(values) > 3 {
-		return errors.New("Border requires 1-3 values")
+func setBorderWidth(panel *ui.Panel, elm *document.Element, v style.Values, side int, host *engine.Host) error {
+	if len(v) != 1 {
+		return fmt.Errorf("border width requires one value")
 	}
-	if len(values) == 3 {
-		BorderLeft{}.Process(panel, elm, values, host)
-		BorderTop{}.Process(panel, elm, values, host)
-		BorderRight{}.Process(panel, elm, values, host)
-		BorderBottom{}.Process(panel, elm, values, host)
+	width := borderSize(style.Value{Str: "medium"}, elm, host, 0)
+	switch v.Keyword() {
+	case "initial", "unset":
+	case "inherit":
+		if parent := elm.Parent.Value(); parent != nil && parent.UI != nil {
+			width = float32(parent.UI.Layout().Border()[side])
+		}
+	default:
+		width = borderSize(v[0], elm, host, -1)
+		if width < 0 {
+			return fmt.Errorf("invalid border width %q", v.CSS())
+		}
+	}
+	sides := panel.BorderSize()
+	if sides[side] != matrix.Float(width) {
+		sides[side] = matrix.Float(width)
+		panel.SetBorderSize(float32(sides[0]), float32(sides[1]), float32(sides[2]), float32(sides[3]))
+	}
+	return nil
+}
+
+func setBorderColor(panel *ui.Panel, elm *document.Element, v style.Values, side int) error {
+	if len(v) != 1 {
+		return fmt.Errorf("border color requires one value")
+	}
+	color := panel.ForegroundColor()
+	switch v.Keyword() {
+	case "initial", "unset":
+	case "inherit":
+		if parent := elm.Parent.Value(); parent != nil && parent.UIPanel != nil {
+			color = parent.UIPanel.BorderColor()[side]
+		}
+	default:
+		var err error
+		if color, err = paintColor(v[0], color); err != nil {
+			return err
+		}
+	}
+	sides := panel.BorderColor()
+	sides[side] = color
+	panel.SetBorderColor(sides[0], sides[1], sides[2], sides[3])
+	return nil
+}
+
+func (p Border) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
+	return applyShorthand(p.Key(), panel, elm, values, host)
+}
+
+// The normal cascade has already expanded these properties. Direct calls to
+// a shorthand processor use the same expansion and longhand implementations.
+func applyShorthand(name string, panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
+	parts := style.ComputeLonghands([]style.Rule{{Property: name, Values: values}})
+	if len(parts) == 0 {
+		return fmt.Errorf("invalid %s value %q", name, values.CSS())
+	}
+	for _, part := range parts {
+		if err := document.LinkedPropertyMap[part.Property].Process(panel, elm, part.Values, host); err != nil {
+			return err
+		}
 	}
 	return nil
 }

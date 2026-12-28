@@ -1,45 +1,17 @@
 /******************************************************************************/
 /* game_interface.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package bootstrap
 
 import (
+	"reflect"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/assets"
-	"reflect"
+	"kaijuengine.com/engine/display"
 )
 
 // GameInterface is the primary interface to implement in order to bootstrap
@@ -62,4 +34,29 @@ type GameInterface interface {
 	// when it is trying to access content. You can use exsiting types that
 	// implement [assets.Database], or you can create your own.
 	ContentDatabase() (assets.Database, error)
+}
+
+// WindowGeometryProvider lets a [GameInterface] request an initial desktop
+// window size and position before Launch. Each non-positive dimension uses
+// the engine default. A negative coordinate centers only that axis.
+type WindowGeometryProvider interface {
+	WindowGeometry() (width, height, x, y int)
+}
+
+// WindowScalingProvider opts into desktop window scaling and Android
+// density-aware UI. Positions, input and Window.SetSize remain in pixels.
+type WindowScalingProvider interface {
+	AutomaticWindowScaling() bool
+}
+
+// PresentModeProvider optionally supplies the game's saved setting before
+// GPU initialization. Games without this method start in Auto.
+type PresentModeProvider interface {
+	InitialPresentMode() display.PresentMode
+}
+
+// WindowTitleProvider lets a [GameInterface] specify its initial window title
+// and, on X11, application class. An empty title uses the build title.
+type WindowTitleProvider interface {
+	WindowTitle() string
 }

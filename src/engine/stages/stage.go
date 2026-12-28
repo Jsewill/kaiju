@@ -1,37 +1,7 @@
 /******************************************************************************/
 /* stage.go                                                                   */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package stages
@@ -39,18 +9,26 @@ package stages
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"log/slog"
+	"reflect"
+	"strconv"
+
 	"kaijuengine.com/build"
 	"kaijuengine.com/debug"
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/assets"
+	"kaijuengine.com/engine/component_schema"
+	"kaijuengine.com/engine/component_schema/go_binding"
 	"kaijuengine.com/engine/encoding/pod"
+	"kaijuengine.com/engine/systems/crashreport"
+	_ "kaijuengine.com/engine_entity_data/engine_entity_data_navigation"
 	"kaijuengine.com/klib"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/registry/shader_data_registry"
 	"kaijuengine.com/rendering"
 	"kaijuengine.com/rendering/loaders/kaiju_mesh"
-	"log/slog"
-	"reflect"
+	"kaijuengine.com/rendering/textures"
 )
 
 const EntryPointAssetKey = "entryPointStage"
@@ -61,8 +39,10 @@ type Stage struct {
 }
 
 type LoadResult struct {
-	Roots    []*engine.Entity
-	Entities []*engine.Entity
+	Navigation   *engine.StageNavigation
+	Roots        []*engine.Entity
+	Entities     []*engine.Entity
+	EntitiesById map[engine.EntityId]*engine.Entity
 }
 
 type StageJson struct {
@@ -76,13 +56,14 @@ type StageJson struct {
 type EntityDescriptionShaderDataField struct {
 	Name  string
 	Index int32
-	Value any
+	Value any `pod:"dynamic"`
 }
 
 type EntityDescription struct {
 	Id             string
 	TemplateId     string
 	Name           string
+	Locked         bool
 	Mesh           string
 	Material       string
 	Textures       []string
@@ -99,6 +80,7 @@ type EntityDescriptionJson struct {
 	Id          string
 	TemplateId  string
 	Name        string
+	Locked      bool `json:"omitempty"`
 	Mesh        int
 	Material    int                     `json:"Mat"`
 	Textures    []int                   `json:"Tex,omitempty"`
@@ -112,7 +94,41 @@ type EntityDescriptionJson struct {
 
 type EntityDataBinding struct {
 	RegistraionKey string
+	Version        int            `json:",omitempty"` // omitted in legacy v1 stages
 	Fields         map[string]any `json:",omitempty"`
+}
+
+// UnmarshalJSON keeps numbers that would lose precision in a float64 intact
+// until the binding's field types are known. Missing scripts may leave them
+// untyped across many editor saves.
+func (b *EntityDataBinding) UnmarshalJSON(data []byte) error {
+	type binding EntityDataBinding
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode((*binding)(b)); err != nil {
+		return err
+	}
+	restoreBindingNumbers(b.Fields)
+	return nil
+}
+
+// Preserve the usual float64 representation for round-trippable JSON values.
+func restoreBindingNumbers(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if n, err := v.Float64(); err == nil && strconv.FormatFloat(n, 'f', -1, 64) == v.String() {
+			return n
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = restoreBindingNumbers(item)
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = restoreBindingNumbers(item)
+		}
+	}
+	return value
 }
 
 func init() {
@@ -179,6 +195,7 @@ func (s *Stage) ToMinimized() StageJson {
 		to.Id = from.Id
 		to.TemplateId = from.TemplateId
 		to.Name = from.Name
+		to.Locked = from.Locked
 		to.Position = from.Position
 		to.Rotation = from.Rotation
 		to.Scale = from.Scale
@@ -213,6 +230,7 @@ func (s *Stage) FromMinimized(ss StageJson) {
 		to.Id = from.Id
 		to.TemplateId = from.TemplateId
 		to.Name = from.Name
+		to.Locked = from.Locked
 		to.Position = from.Position
 		to.Rotation = from.Rotation
 		to.Scale = from.Scale
@@ -237,6 +255,7 @@ func (s *Stage) FromMinimized(ss StageJson) {
 }
 
 func Deserialize(rawData []byte) (Stage, error) {
+	crashreport.Breadcrumb("Decoding stage")
 	if build.Debug && !klib.IsMobile() {
 		j := StageJson{}
 		if err := json.Unmarshal(rawData, &j); err != nil {
@@ -263,162 +282,345 @@ func EntityDescriptionArchiveDeserializer(rawData []byte) (EntityDescription, er
 }
 
 func (s *Stage) Load(host *engine.Host) LoadResult {
-	res := LoadResult{}
-	entityBindings := []func(){}
+	return s.LoadUnder(host, nil)
+}
+
+// LoadUnder sets template parenting before any component captures world poses.
+// Templates have no stage ID and share the current stage navigation service.
+func (s *Stage) LoadUnder(host *engine.Host, rootParent *engine.Entity) LoadResult {
+	crashreport.Breadcrumb("Loading stage")
+	if s.Id != "" {
+		host.BeginNavigationStage(s.Id)
+	}
+	host.ApplyStageLighting(s.Id)
+	res := LoadResult{
+		EntitiesById: make(map[engine.EntityId]*engine.Entity),
+	}
+	var bindings engine.ComponentLoad
+	var models kaiju_mesh.MeshReader
+	var spatial []spatialDrawing
+	// Older stages can omit newly added fields. Start with the same defaults
+	// used by release packaging, computed once per Go type for this load.
+	type layout struct {
+		schema  component_schema.Component
+		initial reflect.Value
+	}
+	defaults := make(map[string]layout)
 	var proc func(se *EntityDescription, parent *engine.Entity)
 	proc = func(se *EntityDescription, parent *engine.Entity) {
-		e := engine.NewEntity(host.WorkGroup())
+		e := host.NewEntity()
 		res.Entities = append(res.Entities, e)
+		if se.Id != "" {
+			id := engine.EntityId(se.Id)
+			if host.SetEntityId(e, id) {
+				res.EntitiesById[id] = e
+			}
+		}
 		if parent != nil {
 			e.SetParent(parent)
 		} else {
 			res.Roots = append(res.Roots, e)
+			if rootParent != nil {
+				e.SetParent(rootParent)
+			}
 		}
 		e.SetName(se.Name)
 		e.Transform.SetPosition(se.Position)
 		e.Transform.SetRotation(se.Rotation)
 		e.Transform.SetScale(se.Scale)
-		// TODO:  Entity data should have been serialized
-		if build.Debug {
-			for i := range se.DataBinding {
-				b, ok := engine.DebugEntityDataRegistry[se.DataBinding[i].RegistraionKey]
-				if ok {
-					bi := reflect.ValueOf(b).Interface()
-					nb := reflect.New(reflect.TypeOf(bi)).Elem()
-					for k, v := range se.DataBinding[i].Fields {
-						f := nb.FieldByName(k)
-						engine.ReflectValueFromJson(v, f)
+		var dynamic bool
+		var writer bool
+		var bounds spatialBounds
+		// Android debug builds load the packaged Stage, whose components
+		// are already typed. Only source bindings need schema migration.
+		if build.Debug && len(se.RawDataBinding) == 0 {
+		bindings:
+			for _, binding := range se.DataBinding {
+				b, ok := engine.DebugEntityDataRegistry[binding.RegistraionKey]
+				if !ok {
+					slog.Error("unresolved binding", "entity", se.Id, "key", binding.RegistraionKey)
+					continue
+				}
+				typ := reflect.TypeOf(b)
+				if typ.Kind() == reflect.Pointer {
+					typ = typ.Elem()
+				}
+				if typ.Kind() != reflect.Struct {
+					slog.Error("invalid binding type", "entity", se.Id, "key", binding.RegistraionKey, "type", typ)
+					continue
+				}
+				data, ok := defaults[binding.RegistraionKey]
+				if !ok {
+					var err error
+					data.schema, err = go_binding.RegisteredSchema(binding.RegistraionKey, typ)
+					if err != nil {
+						slog.Error("invalid component metadata", "key", binding.RegistraionKey, "error", err)
+						continue
 					}
-					reflect.ValueOf(&b).Elem().Set(nb)
-					entityBindings = append(entityBindings, func() {
-						b.Init(e, host)
-					})
-				} else {
-					slog.Error("failed to locate the registered key", "key", se.DataBinding[i].RegistraionKey)
+					data.initial, err = go_binding.DefaultsFor(data.schema, typ)
+					if err != nil {
+						slog.Error("invalid component defaults", "key", binding.RegistraionKey, "error", err)
+						continue
+					}
+					defaults[binding.RegistraionKey] = data
+				}
+				fields, err := data.schema.Migrate(binding.Version, binding.Fields)
+				if err != nil {
+					slog.Error("cannot migrate binding", "entity", se.Id, "key", binding.RegistraionKey, "error", err)
+					continue
+				}
+				nb := reflect.New(typ).Elem()
+				nb.Set(data.initial)
+				for k, v := range fields {
+					if err := engine.TrySetEntityDataValue(go_binding.FieldValue(nb, k), v); err != nil {
+						slog.Error("invalid binding", "entity", se.Id, "key", binding.RegistraionKey, "field", k, "error", err)
+						continue bindings
+					}
+				}
+				if reflect.TypeOf(b).Kind() == reflect.Pointer {
+					nb = nb.Addr()
+				}
+				if !bindings.Bind(host, e, nb.Interface()) {
+					slog.Error("invalid component registration", "key", binding.RegistraionKey)
+				} else if cfg, ok := nb.Interface().(dynamicSurface); ok {
+					dynamic = dynamic || cfg.UsesDynamicTextures()
+					if vt, ok := cfg.(terrainWriter); ok {
+						writer = writer || vt.WritesTerrainVT()
+					}
+				} else if cfg, ok := nb.Interface().(spatialBounds); ok {
+					bounds = cfg
 				}
 			}
 		} else {
 			for i := range se.RawDataBinding {
-				entityBindings = append(entityBindings, func() {
-					se.RawDataBinding[i].(engine.EntityData).Init(e, host)
-				})
+				if !bindings.Bind(host, e, se.RawDataBinding[i]) {
+					slog.Error("unregistered component or invalid entity data",
+						"type", reflect.TypeOf(se.RawDataBinding[i]))
+				} else if cfg, ok := se.RawDataBinding[i].(dynamicSurface); ok {
+					dynamic = dynamic || cfg.UsesDynamicTextures()
+					if vt, ok := cfg.(terrainWriter); ok {
+						writer = writer || vt.WritesTerrainVT()
+					}
+				} else if cfg, ok := se.RawDataBinding[i].(spatialBounds); ok {
+					bounds = cfg
+				}
 			}
 		}
 		if se.Mesh != "" {
-			// TODO:  Handle error?
-			SetupEntityFromDescription(e, host, se)
+			if writer {
+				e.AddNamedData(engine.TextureWriterMeshKey, se.Mesh)
+			}
+			if item, ok := deferSpatialDrawing(e, se, bounds); ok && !dynamic {
+				// HLOD may never admit the detail mesh. Resolve its live writer
+				// material before Init without queuing the geometry for drawing.
+				if writer && item.lod != nil {
+					pending, err := prepareSurface(e, host, se, false, false)
+					if err != nil {
+						slog.Error("failed to prepare HLOD writer", "entity", se.Id, "error", err)
+					} else {
+						pending.ShaderData.Deactivate()
+						item.pending = pending
+					}
+				}
+				spatial = append(spatial, item)
+			} else if _, err := setupEntityFromDescription(e, host, se, &models, dynamic); err != nil {
+				slog.Error("failed to load entity drawing", "entity", se.Id, "error", err)
+			}
 		}
 		for i := range se.Children {
 			proc(&se.Children[i], e)
 		}
-		// TODO:  Call the init for bound data after all have been created
 	}
 	for i := range s.Entities {
 		proc(&s.Entities[i], nil)
 	}
-	for i := range entityBindings {
-		entityBindings[i]()
-	}
+	watchSpatialDrawings(host, spatial)
+	bindings.Finish(host)
+	res.Navigation = host.Navigation()
 	return res
 }
 
-func SetupEntityFromDescription(e *engine.Entity, host *engine.Host, se *EntityDescription) (*engine.Entity, error) {
-	ad := host.AssetDatabase()
-	meshId := se.Mesh
-	materialId := se.Material
-	textureIds := se.Textures
-	var km kaiju_mesh.KaijuMesh
-	var err error
-	// TODO:  Should these just be in the content database (no switch)?
-	switch meshId {
-	case "quad":
-		km.Verts, km.Indexes = rendering.MeshQuadData()
-	case "plane":
-		km.Verts, km.Indexes = rendering.MeshPlaneData()
-	default:
-		var kmData []byte
-		kmData, err = ad.Read(meshId)
-		if err != nil {
-			slog.Error("failed to load the mesh data", "id", meshId, "error", err)
-			return nil, err
-		}
-		km, err = kaiju_mesh.Deserialize(kmData)
+// ResolveTextures fills trailing material slots after positional Stage overrides.
+// A diffuse-only override, for example, inherits the other PBR maps.
+func ResolveTextures(mat *rendering.Material, overrides []*rendering.Texture) []*rendering.Texture {
+	if len(overrides) == 0 {
+		return mat.Textures
 	}
-	if err != nil {
-		slog.Error("failed to deserialize the mesh data", "id", meshId, "error", err)
+	if len(overrides) < len(mat.Textures) {
+		return append(overrides, mat.Textures[len(overrides):]...)
+	}
+	return overrides
+}
+
+// Choose a private sampler table before queuing the draw. Component Init can
+// be deferred until after its first frame when a Stage loads during gameplay.
+type dynamicSurface interface{ UsesDynamicTextures() bool }
+type terrainWriter interface{ WritesTerrainVT() bool }
+
+const dynamicMaterialKey = engine.DynamicMaterialKey
+
+// BindTextureSlot connects a component opting into UsesDynamicTextures to a
+// sampler on its own Stage surface. Pass nil to restore the original texture.
+func BindTextureSlot(e *engine.Entity, host *engine.Host, slot int) (func(*rendering.Texture), error) {
+	for _, v := range e.NamedData(dynamicMaterialKey) {
+		if mat, ok := v.(*rendering.Material); ok {
+			return host.Drawings.BindTextureSlot(mat, slot)
+		}
+	}
+	return nil, errors.New("texture output requires a Stage mesh on this entity")
+}
+
+func SetupEntityFromDescription(e *engine.Entity, host *engine.Host, se *EntityDescription) (*engine.Entity, error) {
+	return SetupEntityFromDescriptionWithReader(e, host, se, nil)
+}
+
+// SetupEntityFromDescriptionWithReader shares decoded geometry across adjacent
+// parts of a model. Use one reader per synchronous load of a Stage snapshot.
+// A nil reader loads just this entity.
+func SetupEntityFromDescriptionWithReader(e *engine.Entity, host *engine.Host, se *EntityDescription, models *kaiju_mesh.MeshReader) (*engine.Entity, error) {
+	return SetupMeshWithTextures(e, host, se, models, false)
+}
+
+// SetupMeshWithTextures lets a production capture opt in to the same
+// private texture bindings a runtime Stage uses for dynamic surfaces.
+func SetupMeshWithTextures(e *engine.Entity, host *engine.Host, se *EntityDescription, models *kaiju_mesh.MeshReader, dynamic bool) (*engine.Entity, error) {
+	if models == nil {
+		models = new(kaiju_mesh.MeshReader)
+	}
+	return setupEntityFromDescription(e, host, se, models, dynamic)
+}
+
+func setupEntityFromDescription(e *engine.Entity, host *engine.Host, se *EntityDescription, models *kaiju_mesh.MeshReader, dynamic bool) (*engine.Entity, error) {
+	if _, err := setupDrawing(e, host, se, models, dynamic, false); err != nil {
 		return nil, err
 	}
-	mesh := host.MeshCache().Mesh(meshId, km.Verts, km.Indexes)
-	var mat *rendering.Material
+	return e, nil
+}
+
+func setupDrawing(e *engine.Entity, host *engine.Host, se *EntityDescription, models *kaiju_mesh.MeshReader, dynamic, proxy bool) (rendering.DrawInstance, error) {
+	mesh, err := loadDrawingMesh(host, se.Mesh, models)
+	if err != nil {
+		return nil, err
+	}
+	draw, err := prepareSurface(e, host, se, dynamic, proxy)
+	if err != nil {
+		return nil, err
+	}
+	draw.Mesh = mesh
+	host.Drawings.AddDrawing(*draw)
+	return draw.ShaderData, nil
+}
+
+func loadDrawingMesh(host *engine.Host, meshId string, models *kaiju_mesh.MeshReader) (*rendering.Mesh, error) {
+	var err error
+	mesh, cached := host.MeshCache().FindMesh(meshId)
+	if !cached {
+		mesh, err = host.MeshCache().ArchivedGeometry(meshId, func() ([]rendering.Vertex, []uint32, error) {
+			source, err := kaiju_mesh.ReadMesh(meshId, host)
+			return source.Verts, source.Indexes, err
+		})
+		if err != nil {
+			slog.Warn("Could not load Virtualized Geometry, using mesh product", "mesh", meshId, "error", err)
+		}
+		cached = mesh != nil
+		err = nil
+	}
+	if !cached {
+		var km kaiju_mesh.KaijuMesh
+		var builtIn bool
+		meshRef := kaiju_mesh.ParseMeshRef(meshId)
+		if meshRef.Key == "" {
+			km.Verts, km.Indexes, builtIn = rendering.BuiltInMeshData(meshId)
+		}
+		if !builtIn {
+			km, err = models.Read(meshId, host)
+		}
+		if err != nil {
+			slog.Error("failed to deserialize the mesh data", "id", meshId, "error", err)
+			return nil, err
+		}
+		mesh = host.MeshCache().MeshWithGeometry(meshId, km.Verts, km.Indexes, km.VirtualizedGeometry)
+	}
+	return mesh, nil
+}
+
+func prepareSurface(e *engine.Entity, host *engine.Host, se *EntityDescription, dynamic, proxy bool) (*rendering.Drawing, error) {
+	ad := host.AssetDatabase()
+	materialId := se.Material
+	textureIds := se.Textures
 	if materialId == "" {
 		slog.Warn("no material provided for SpawnMesh, will use fallback material")
 		materialId = assets.MaterialDefinitionBasic
 	}
-	mat, err = host.MaterialCache().Material(materialId)
+	mat, err := host.MaterialCache().Material(materialId)
 	if err != nil {
 		slog.Error("failed to create the standard material", "error", err)
 		return nil, err
 	}
 	texs := make([]*rendering.Texture, 0, len(textureIds))
 	for i := range textureIds {
+		if def, err := mat.VirtualOverride(host.TextureCache(), i, textureIds[i]); err != nil {
+			return nil, err
+		} else if def != nil {
+			texs = append(texs, def)
+			continue
+		}
 		texData, err := ad.Read(textureIds[i])
 		if err != nil {
 			slog.Error("failed to read the texture file", "id", textureIds[i], "error", err)
 			return nil, err
 		}
 		// TODO:  Should be reading the filter from the configuration file
-		tex, err := rendering.NewTextureFromMemory(textureIds[i],
-			texData, 0, 0, rendering.TextureFilterLinear)
+		tex, err := host.TextureCache().InsertRawTexture(textureIds[i],
+			texData, 0, 0, textures.TextureFilterLinear)
 		if err != nil {
 			slog.Error("failed to create the texture from it's data", "id", textureIds[i], "error", err)
 			return nil, err
 		}
 		texs = append(texs, tex)
 	}
-	// TODO:  This should be based on the rendering.MaterialData texture count
-	if len(textureIds) == 0 {
-		slog.Warn("missing textures for mesh, using a fallback one")
+	texs = ResolveTextures(mat, texs)
+	if len(texs) == 0 {
 		tex, err := host.TextureCache().Texture(assets.TextureSquare,
-			rendering.TextureFilterLinear)
+			textures.TextureFilterLinear)
 		if err != nil {
 			slog.Error("failed to create the default texture", "error", err)
 		}
 		texs = append(texs, tex)
 	}
-	mat = mat.CreateInstance(texs)
-	sd := shader_data_registry.Create(mat.Shader.ShaderDataName())
-	for i := range texs {
-		texs[i].DelayedCreate(host.Window.GpuInstance.PrimaryDevice())
+	if dynamic {
+		mat = mat.DynamicInstance(texs)
+	} else {
+		mat = mat.CreateInstance(texs)
 	}
+	sd := shader_data_registry.CreateForShader(mat.Shader)
+	if err := ApplyShaderData(sd, se.ShaderData); err != nil {
+		if sd != nil {
+			sd.Destroy()
+		}
+		return nil, err
+	}
+	host.RunOnRenderThread(func(device *rendering.GPUDevice) {
+		for i := range texs {
+			texs[i].DelayedCreate(device)
+		}
+	})
 	draw := rendering.Drawing{
 		Material:   mat,
-		Mesh:       mesh,
 		ShaderData: sd,
 		Transform:  &e.Transform,
 		ViewCuller: &host.Cameras.Primary,
 	}
-	e.StoreShaderData(sd)
-	// TODO:  Keeping this simple reflection for now so that this is flexible
-	// for the future. I want to think this through and not be locked into any
-	// one way of doing things.
-	if len(se.ShaderData) > 0 {
-		v := reflect.ValueOf(sd)
-		for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
-			v = v.Elem()
+	if proxy {
+		// Keep the proxy out of ShaderData and writer lookups. It is
+		// controlled by its whole region, independently of the source draw.
+		e.AddNamedData(HLODProxyKey, sd)
+	} else {
+		if dynamic || len(e.NamedData(engine.TextureWriterMeshKey)) != 0 {
+			e.AddNamedData(dynamicMaterialKey, mat)
 		}
-		if build.Debug {
-			for i := range se.ShaderData {
-				f := v.Field(int(se.ShaderData[i].Index))
-				engine.ReflectValueFromJson(se.ShaderData[i].Value, f)
-			}
-		} else {
-			for i := range se.ShaderData {
-				f := v.Field(int(se.ShaderData[i].Index))
-				f.Set(reflect.ValueOf(se.ShaderData[i].Value))
-			}
-		}
+		e.StoreShaderData(sd)
 	}
-	host.Drawings.AddDrawing(draw)
 	e.OnDestroy.Add(func() { sd.Destroy() })
-	return e, nil
+	return &draw, nil
 }

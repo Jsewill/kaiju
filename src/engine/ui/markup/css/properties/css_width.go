@@ -1,94 +1,54 @@
 /******************************************************************************/
 /* css_width.go                                                               */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package properties
 
 import (
 	"fmt"
+
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/ui"
-	"kaijuengine.com/engine/ui/markup/css/functions"
-	"kaijuengine.com/engine/ui/markup/css/helpers"
-	"kaijuengine.com/engine/ui/markup/css/rules"
+	"kaijuengine.com/engine/ui/markup/css/style"
 	"kaijuengine.com/engine/ui/markup/document"
-	"strings"
 )
 
-func (p Width) Process(panel *ui.Panel, elm *document.Element, values []rules.PropertyValue, host *engine.Host) error {
-	var width float32
-	var err error = nil
-	if values[0].Str == "initial" {
-		return nil
-	}
+func (p Width) Process(panel *ui.Panel, elm *document.Element, values style.Values, host *engine.Host) error {
 	if len(values) != 1 {
-		err = fmt.Errorf("expected exactly 1 value but got %d", len(values))
-	} else if values[0].Str == "fit-content" {
+		return fmt.Errorf("width expects one value")
+	}
+
+	switch values.Keyword() {
+	case "initial", "auto", "unset", "fit-content":
 		panel.FitContentWidth()
 		return nil
-	} else {
-		width = helpers.NumFromLength(values[0].Str, host.Window)
 	}
-	if err == nil {
-		panel.DontFitContentWidth()
-		l := panel.Base().Layout()
-		if strings.HasSuffix(values[0].Str, "%") {
-			if l.Ui().Entity().IsRoot() {
-				l.ScaleWidth(float32(host.Window.Width()) * width)
-				return nil
-			}
-			pLayout := ui.FirstOnEntity(l.Ui().Entity().Parent).Layout()
-			os := pLayout.PixelSize().X()
-			s := os
-			s -= pLayout.Padding().Horizontal()
-			s -= pLayout.Border().Horizontal()
-			if os > 0 && s < 0 {
-				s = 0.001
-			}
-			l.ScaleWidth(s * width)
-		} else if values[0].IsFunction() {
-			if values[0].Str == "calc" {
-				val := values[0]
-				val.Args = append(val.Args, "width")
-				res, _ := functions.Calc{}.Process(panel, elm, val)
-				width = helpers.NumFromLength(res, host.Window)
-				l.ScaleWidth(width)
-			}
-		} else {
-			panel.Base().Layout().ScaleWidth(width)
+	w, _ := cssContainingSize(panel)
+	if panel.Base().Entity().IsRoot() && host != nil && host.Window != nil {
+		w = float32(host.Window.GameWidth())
+	}
+	if !panel.UsesCSSPaint() && panel.Base().Entity().Parent != nil {
+		if parent := ui.FirstPanelOnEntity(panel.Base().Entity().Parent); parent != nil && parent.IsGrid() {
+			w = parent.GridCellWidth()
 		}
 	}
-	return err
+	value, err := values[0].ResolveLength(cssLengthContext(elm, host, w))
+	if err != nil {
+		return err
+	}
+	if values[0].IsFunction() && values[0].Str == "calc" {
+		value = max(0, value)
+	}
+	if value < 0 {
+		return fmt.Errorf("negative width")
+	}
+	value = applyWidthConstraints(panel, value)
+	panel.DontFitContentWidth()
+	panel.SetCSSWidth(value)
+	if c := currentSizingConstraints(panel); c.HasAspectRatio() {
+		panel.SetCSSHeight(applyHeightConstraints(panel, value/c.AspectRatio))
+	}
+	return nil
 }

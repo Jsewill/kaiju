@@ -1,46 +1,18 @@
 /******************************************************************************/
 /* skin_animation.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package framework
 
 import (
-	"kaijuengine.com/matrix"
-	"kaijuengine.com/rendering/loaders/kaiju_mesh"
-	"kaijuengine.com/rendering/loaders/load_result"
 	"math"
+	"sort"
+
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/rendering"
+	"kaijuengine.com/rendering/loaders/kaiju_mesh"
 )
 
 type SkinAnimation struct {
@@ -50,6 +22,7 @@ type SkinAnimation struct {
 	time          float64
 	totalTime     float64
 	absFrameTimes []float64
+	tracks        []kaiju_mesh.AnimationTrack
 }
 
 type SkinAnimationFrame struct {
@@ -61,6 +34,7 @@ type SkinAnimationFrame struct {
 func NewSkinAnimation(anim kaiju_mesh.KaijuMeshAnimation) SkinAnimation {
 	s := SkinAnimation{
 		Animation: anim,
+		tracks:    anim.Tracks(),
 		frame:     -1,
 	}
 	s.absFrameTimes = make([]float64, len(s.Animation.Frames))
@@ -102,13 +76,20 @@ func (a *SkinAnimation) FindNextFrameForBone(boneId int32, pathType kaiju_mesh.A
 }
 
 func (a *SkinAnimation) CurrentFrame() SkinAnimationFrame {
+	if !a.IsValid() {
+		return SkinAnimationFrame{}
+	}
+	i := max(0, a.frame)
 	return SkinAnimationFrame{
-		Key:     &a.Animation.Frames[a.frame],
-		AbsTime: a.absFrameTimes[a.frame],
+		Key:     &a.Animation.Frames[i],
+		AbsTime: a.absFrameTimes[i],
 	}
 }
 
 func (a *SkinAnimation) NextFrame() SkinAnimationFrame {
+	if !a.IsValid() {
+		return SkinAnimationFrame{}
+	}
 	return SkinAnimationFrame{
 		Key:     &a.Animation.Frames[a.nextFrame],
 		AbsTime: a.absFrameTimes[a.nextFrame],
@@ -116,51 +97,48 @@ func (a *SkinAnimation) NextFrame() SkinAnimationFrame {
 }
 
 func (a *SkinAnimation) Update(deltaTime float64) {
-	if len(a.Animation.Frames) <= 1 {
+	if !a.IsValid() {
 		return
 	}
-	// Setting first frame is crutial, it shouldn't be skipped by large delta time
+	// Show the initial pose for one update even when loading took a long time.
 	if a.frame < 0 {
 		a.frame = 0
-		a.nextFrame = min(a.frame+1, len(a.Animation.Frames)-1)
-	} else {
+	} else if a.totalTime > 0 && !math.IsNaN(deltaTime) && !math.IsInf(deltaTime, 0) {
 		a.time += deltaTime
-		nextTime := a.absFrameTimes[a.nextFrame]
-		for a.time >= nextTime {
-			a.frame++
-			if a.time > a.totalTime {
-				a.time = math.Mod(a.time, a.totalTime)
-				a.frame = 0
+		if a.time >= a.totalTime || a.time < 0 {
+			a.time = math.Mod(a.time, a.totalTime)
+			if a.time < 0 {
+				a.time += a.totalTime
 			}
-			a.nextFrame = min(a.frame+1, len(a.Animation.Frames)-1)
-			nextTime = a.absFrameTimes[a.nextFrame]
 		}
+		a.frame = sort.Search(len(a.absFrameTimes), func(i int) bool {
+			return a.absFrameTimes[i] > a.time
+		}) - 1
 	}
+	a.nextFrame = min(a.frame+1, len(a.Animation.Frames)-1)
 }
 
-func (a *SkinAnimation) Interpolate(from, to SkinAnimationFrame) [4]float32 {
-	if matrix.Vec4Approx(from.Bone.Data, to.Bone.Data) {
-		return from.Bone.Data
+func (a *SkinAnimation) Interpolate(from, to SkinAnimationFrame) [4]matrix.Float {
+	return kaiju_mesh.InterpolateBone(from.Bone, to.Bone, a.time-from.AbsTime, to.AbsTime-from.AbsTime)
+}
+
+// Apply samples each channel independently. A key on a different joint, or
+// another property of the same joint, must never interrupt a longer segment.
+func (a *SkinAnimation) Apply(skin *rendering.SkinnedShaderDataHeader) {
+	for i := range a.tracks {
+		track := &a.tracks[i]
+		bone := skin.FindBone(int32(track.NodeIndex))
+		if bone == nil {
+			continue
+		}
+		data := track.Sample(a.time)
+		switch track.PathType {
+		case kaiju_mesh.AnimPathTranslation:
+			bone.Transform.SetLocalPosition(matrix.Vec3FromSlice(data[:]))
+		case kaiju_mesh.AnimPathRotation:
+			bone.Transform.SetRotation(matrix.Quaternion(data).ToEuler())
+		case kaiju_mesh.AnimPathScale:
+			bone.Transform.SetScale(matrix.Vec3FromSlice(data[:]))
+		}
 	}
-	t0 := from.AbsTime
-	t1 := to.AbsTime
-	if t1 < t0 {
-		t1 += t0
-	}
-	t := (a.time - t0) / (t1 - t0)
-	switch from.Bone.PathType {
-	case load_result.AnimPathRotation:
-		q0 := matrix.Quaternion(from.Bone.Data)
-		q1 := matrix.Quaternion(to.Bone.Data)
-		quat := matrix.QuaternionSlerp(q0, q1, float32(t))
-		return quat
-	case load_result.AnimPathTranslation:
-		fallthrough
-	case load_result.AnimPathScale:
-		p0 := matrix.Vec3FromSlice(from.Bone.Data[:])
-		p1 := matrix.Vec3FromSlice(to.Bone.Data[:])
-		out := matrix.Vec3Lerp(p0, p1, float32(t))
-		return [4]float32{out.X(), out.Y(), out.Z(), 1}
-	}
-	return from.Bone.Data
 }

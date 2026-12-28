@@ -1,46 +1,19 @@
 /******************************************************************************/
 /* shader.go                                                                  */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
+	"log/slog"
+	"runtime"
+	"strings"
+	"weak"
+
 	"kaijuengine.com/engine/assets"
 	"kaijuengine.com/platform/profiler/tracing"
-	vk "kaijuengine.com/rendering/vulkan"
-	"weak"
 )
 
 type ShaderType int
@@ -51,8 +24,11 @@ const (
 )
 
 type Shader struct {
+	frameProgram *frameProgram
+	cleanup      runtime.Cleanup
 	RenderId     ShaderId
 	data         ShaderDataCompiled
+	properties   *propertySource
 	Material     MaterialData
 	DriverData   ShaderDriverData
 	subShaders   map[string]*Shader
@@ -62,21 +38,32 @@ type Shader struct {
 }
 
 type ShaderData struct {
+	// Web exports append the renderer's WGSL companion to the original
+	// reflection so parameter slots and Stage overrides stay identical.
+	WGSL string `visible:"false" json:",omitempty"`
+	// Bound only by MaterialProgram. Ordinary shader assets read stages by ID.
+	modules                     *materialModules `visible:"false"`
 	Name                        string
+	DrawInstanceData            string `label:"Draw Instance Data"`
 	EnableDebug                 bool
-	Vertex                      string              `options:""`
-	VertexFlags                 string              `tip:"CompileFlags"`
-	Fragment                    string              `options:""`
-	FragmentFlags               string              `tip:"CompileFlags"`
-	Geometry                    string              `options:""`
-	GeometryFlags               string              `tip:"CompileFlags"`
-	TessellationControl         string              `options:""`
-	TessellationControlFlags    string              `tip:"CompileFlags"`
-	TessellationEvaluation      string              `options:""`
-	TessellationEvaluationFlags string              `tip:"CompileFlags"`
-	Compute                     string              `options:""`
-	ComputeFlags                string              `tip:"CompileFlags"`
-	LayoutGroups                []ShaderLayoutGroup `visible:"false"`
+	Vertex                      string                `options:""`
+	VertexFlags                 string                `tip:"CompileFlags"`
+	Fragment                    string                `options:""`
+	FragmentFlags               string                `tip:"CompileFlags"`
+	Geometry                    string                `options:""`
+	GeometryFlags               string                `tip:"CompileFlags"`
+	TessellationControl         string                `options:""`
+	TessellationControlFlags    string                `tip:"CompileFlags"`
+	TessellationEvaluation      string                `options:""`
+	TessellationEvaluationFlags string                `tip:"CompileFlags"`
+	Compute                     string                `options:""`
+	ComputeFlags                string                `tip:"CompileFlags"`
+	LayoutVersion               int                   `visible:"false" json:",omitempty"`
+	InstanceLayout              *ShaderInstanceLayout `visible:"false" json:",omitempty"`
+	PropertyVersion             int                   `visible:"false" json:",omitempty"`
+	Properties                  []ShaderProperty      `visible:"false" json:",omitempty"`
+	Responses                   []Response            `visible:"false" json:",omitempty"`
+	LayoutGroups                []ShaderLayoutGroup   `visible:"false"`
 	SamplerLabels               []string
 	VertexSpv                   string
 	FragmentSpv                 string
@@ -87,18 +74,58 @@ type ShaderData struct {
 }
 
 type ShaderDataCompiled struct {
+	WGSL                   string
+	modules                *materialModules
 	Name                   string
+	DrawInstanceData       string
 	Vertex                 string
 	Fragment               string
 	Geometry               string
 	TessellationControl    string
 	TessellationEvaluation string
 	Compute                string
+	LayoutVersion          int
+	InstanceLayout         *ShaderInstanceLayout
+	PropertyVersion        int
+	Properties             []ShaderProperty
+	Responses              []Response
 	LayoutGroups           []ShaderLayoutGroup
+	drawBuffers            []ShaderLayout
+	descriptors            DescriptorSetLayoutStructure
+	layoutError            error
+	standaloneFragment     bool
 	SamplerLabels          []string
+	drawInputs             []shaderDrawInput
+	samplesScene           bool
+	skyField               bool
+	postField              bool
+	virtualFeedback        bool
+}
+
+// Fragment input indices select the subpass's input references, independently
+// of descriptor bindings and framebuffer attachment numbers.
+type shaderDrawInput struct {
+	index   int
+	binding uint32
 }
 
 func (s *ShaderDataCompiled) IsCompute() bool { return s.Compute != "" }
+
+func (d ShaderData) DrawInstanceDataName() string {
+	return drawInstanceDataName(d.DrawInstanceData, d.Name)
+}
+
+func (sd ShaderDataCompiled) DrawInstanceDataName() string {
+	return drawInstanceDataName(sd.DrawInstanceData, sd.Name)
+}
+
+func drawInstanceDataName(name, fallback string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fallback
+	}
+	return name
+}
 
 func (s *ShaderDataCompiled) SelectLayout(stage string) *ShaderLayoutGroup {
 	for i := range s.LayoutGroups {
@@ -114,13 +141,22 @@ func (sd *ShaderDataCompiled) WorkGroups() [3]uint32 {
 		return [3]uint32{0, 0, 0}
 	}
 	g := sd.SelectLayout("Compute")
+	if g == nil {
+		return [3]uint32{}
+	}
 	return g.WorkGroups
 }
 
 func (sd *ShaderDataCompiled) Stride() uint32 {
+	if sd.InstanceLayout != nil {
+		return sd.instanceStride()
+	}
 	stride := uint32(0)
 	if !sd.IsCompute() {
 		g := sd.SelectLayout("Vertex")
+		if g == nil {
+			return 0
+		}
 		for i := range g.Layouts {
 			l := &g.Layouts[i]
 			if l.Source == "in" && l.Location >= 8 {
@@ -131,81 +167,68 @@ func (sd *ShaderDataCompiled) Stride() uint32 {
 	return stride
 }
 
-func (sd *ShaderDataCompiled) ToAttributeDescription(locationStart uint32) []vk.VertexInputAttributeDescription {
-	defer tracing.NewRegion("Shader.ToAttributeDescription").End()
-	attrs := make([]vk.VertexInputAttributeDescription, 0)
-	offset := uint32(0)
-	if !sd.IsCompute() {
-		g := sd.SelectLayout("Vertex")
-		for i := range g.Layouts {
-			l := &g.Layouts[i]
-			if l.Source == "in" && uint32(l.Location) >= locationStart {
-				dt := defTypes[l.Type]
-				dt.repeat *= max(1, l.Count)
-				for r := range dt.repeat {
-					attrs = append(attrs, vk.VertexInputAttributeDescription{
-						Location: uint32(l.Location + r),
-						Binding:  1,
-						Format:   dt.format,
-						Offset:   offset,
-					})
-					offset += dt.size
-				}
-			}
-		}
-	}
-	return attrs
-}
-
 func (sd *ShaderDataCompiled) ToDescriptorSetLayoutStructure() DescriptorSetLayoutStructure {
 	defer tracing.NewRegion("Shader.ToDescriptorSetLayoutStructure").End()
-	structure := DescriptorSetLayoutStructure{}
-	for _, g := range sd.LayoutGroups {
-		for _, layout := range g.Layouts {
-			if layout.Binding < 0 {
-				continue
-			}
-			skip := false
-			for i := range structure.Types {
-				// TODO:  This can happen across 2+ different files (vert/frag)
-				// but an error should be shown if things don't match up or
-				// if it is the same file
-				if structure.Types[i].Binding == uint32(layout.Binding) {
-					structure.Types[i].Flags |= g.DescriptorFlag()
-					skip = true
-					break
-				}
-			}
-			if skip {
-				continue
-			}
-			structure.Types = append(structure.Types, DescriptorSetLayoutStructureType{
-				Type:    layout.DescriptorType(),
-				Flags:   g.DescriptorFlag(),
-				Count:   max(1, uint32(layout.Count)),
-				Binding: uint32(layout.Binding),
-			})
-		}
+	if sd.descriptors.Types != nil || sd.layoutError != nil {
+		return sd.descriptors
 	}
+	structure, _ := mergeDescriptorLayouts(sd.LayoutGroups)
 	return structure
 }
 
 func (d *ShaderData) Compile() ShaderDataCompiled {
 	defer tracing.NewRegion("Shader.Compile").End()
-	return ShaderDataCompiled{
+	compiled := ShaderDataCompiled{
+		WGSL:                   d.WGSL,
+		modules:                d.modules,
 		Name:                   d.Name,
+		DrawInstanceData:       d.DrawInstanceDataName(),
 		Vertex:                 d.VertexSpv,
 		Fragment:               d.FragmentSpv,
 		Geometry:               d.GeometrySpv,
 		Compute:                d.ComputeSpv,
 		TessellationControl:    d.TessellationControlSpv,
 		TessellationEvaluation: d.TessellationEvaluationSpv,
+		LayoutVersion:          d.LayoutVersion,
+		InstanceLayout:         d.InstanceLayout,
+		PropertyVersion:        d.PropertyVersion,
+		Properties:             cloneProperties(d.Properties),
+		Responses:              cloneResponses(d.Responses),
 		LayoutGroups:           d.LayoutGroups,
 		SamplerLabels:          d.SamplerLabels,
 	}
+	compiled.descriptors, compiled.layoutError = mergeDescriptorLayouts(d.LayoutGroups)
+	compiled.drawBuffers = compiled.DrawBuffers()
+	if fragment := compiled.SelectLayout("Fragment"); fragment != nil {
+		for i := range fragment.Layouts {
+			l := &fragment.Layouts[i]
+			if l.isSkyField() {
+				compiled.skyField = true
+			}
+			if l.isPostField() {
+				compiled.postField = true
+			}
+			if l.isVirtualFeedback() {
+				compiled.virtualFeedback = true
+			}
+			if index, ok := sceneInputIndex(*l); ok {
+				compiled.samplesScene = true
+				compiled.drawInputs = append(compiled.drawInputs, shaderDrawInput{index, uint32(l.Binding)})
+			} else if l.Type == "subpassInput" && l.Binding >= 0 && l.Set <= 0 {
+				compiled.drawInputs = append(compiled.drawInputs, shaderDrawInput{l.InputAttachment, uint32(l.Binding)})
+			} else if compiled.Fragment == reducedFragment && l.Set <= 0 && l.Binding == 2 && l.Type == "sampler2D" {
+				// The first input reference is sampled in full-resolution
+				// coordinates. GLSL samplers have no input_attachment_index.
+				compiled.drawInputs = append(compiled.drawInputs, shaderDrawInput{0, uint32(l.Binding)})
+			}
+		}
+	}
+	return compiled
 }
 
 func (s *Shader) ShaderDataName() string { return s.data.Name }
+
+func (s *Shader) DrawInstanceDataName() string { return s.data.DrawInstanceDataName() }
 
 func (s *Shader) AddSubShader(key string, shader *Shader) {
 	shader.pipelineInfo = s.pipelineInfo
@@ -231,17 +254,31 @@ func NewShader(shaderData ShaderDataCompiled) *Shader {
 	if shaderData.Compute != "" {
 		s.Type = ShaderTypeCompute
 	}
+	s.publishProperties()
 	return s
 }
 
 func (s *Shader) Reload(shaderData ShaderDataCompiled) {
+	s.reload(shaderData)
+	s.publishProperties()
+}
+
+func (s *Shader) reload(shaderData ShaderDataCompiled) {
+	s.frameProgram = nil
 	s.RenderId = ShaderId{}
 	s.data = shaderData
+	s.Type = ShaderTypeGraphics
+	if shaderData.IsCompute() {
+		s.Type = ShaderTypeCompute
+	}
 	s.DriverData = NewShaderDriverData()
 }
 
 func (s *Shader) DelayedCreate(device *GPUDevice, assetDatabase assets.Database) {
-	device.CreateShader(s, assetDatabase)
+	if err := device.CreateShader(s, assetDatabase); err != nil {
+		slog.Error("Shader creation failed", "shader", s.data.Name, "error", err)
+		return
+	}
 	for _, ss := range s.subShaders {
 		device.CreateShader(ss, assetDatabase)
 	}

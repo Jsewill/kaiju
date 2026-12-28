@@ -1,122 +1,238 @@
 /******************************************************************************/
 /* settings_workspace.go                                                      */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package settings_workspace
 
 import (
 	"log/slog"
+	"reflect"
 	"strconv"
 	"strings"
 
 	"kaijuengine.com/editor/editor_plugin"
 	"kaijuengine.com/editor/editor_settings"
+	"kaijuengine.com/editor/editor_stage_manager/data_binding_renderer"
+	"kaijuengine.com/editor/editor_workspace"
 	"kaijuengine.com/editor/editor_workspace/common_workspace"
+	"kaijuengine.com/editor/editor_workspace_registry"
 	"kaijuengine.com/editor/project"
-	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/systems/crashreport"
 	"kaijuengine.com/engine/ui"
 	"kaijuengine.com/engine/ui/markup/document"
 	"kaijuengine.com/klib"
 	"kaijuengine.com/platform/filesystem"
 	"kaijuengine.com/platform/profiler/tracing"
+	"kaijuengine.com/rendering/textures"
+	vg "kaijuengine.com/rendering/virtual_geometry"
 )
 
-const uiFile = "editor/ui/workspace/settings_workspace.go.html"
+const (
+	ID          = "settings"
+	DisplayName = "Settings"
+
+	uiFile = "editor/ui/workspace/settings_workspace.go.html"
+)
+
+func init() {
+	editor_workspace_registry.Register(&SettingsWorkspace{})
+}
+
+// editorRecompiler is a typed-service interface the settings workspace
+// asserts onto the editor to trigger a plugin-aware recompile. Defined here
+// (not on WorkspaceEditorInterface) because only this workspace needs it —
+// the editor satisfies it implicitly by having the matching method.
+type editorRecompiler interface {
+	RecompileWithPlugins(plugins []editor_plugin.PluginInfo, onComplete func(err error)) error
+}
+
+// editorWorkspaceController is the typed-service interface for live
+// workspace lifecycle management (apply enable/visible/order changes from
+// settings UI). The editor satisfies it implicitly.
+type editorWorkspaceController interface {
+	ApplyWorkspaceConfigChanges()
+}
 
 type SettingsWorkspace struct {
 	common_workspace.CommonWorkspace
-	projectSettingsBox *document.Element
-	editorSettingsBox  *document.Element
-	pluginSettingsBox  *document.Element
-	editor             SettingsWorkspaceEditorInterface
-	editorSettings     *editor_settings.Settings
-	projectSettings    *project.Settings
-	plugins            []editor_plugin.PluginInfo
-	pluginInitStates   []bool
-	reloadRequested    bool
-	recompiling        bool
-	downloadingPlugin  bool
+	tooltips            common_workspace.RowTooltips
+	packageDialog       *packageDialog
+	packageDelay        float64
+	page                string
+	collapsed           map[string]bool
+	editor              editor_workspace.WorkspaceEditorInterface
+	editorSettings      *editor_settings.Settings
+	projectSettings     *project.Settings
+	geometryOnOpen      vg.Settings
+	plugins             []editor_plugin.PluginInfo
+	extensions          []editor_plugin.LuaExtension
+	luaInstallStatus    string
+	reloadRequested     bool
+	recompiling         bool
+	downloadingPlugin   bool
+	shortcutCapture     *shortcutCaptureState
+	isSettingKeybinding bool
+	inputs              inputEditor
+	projectBeforeEdit   []inspectorGroup
+	editorBeforeEdit    []inspectorGroup
+}
+
+// workspaceRowData is the per-row data the Workspaces panel template loops over.
+// Built fresh on every UI render so the displayed state reflects what's
+// actually persisted in settings + what's actually registered.
+type workspaceRowData struct {
+	ID          string
+	DisplayName string
+	Enabled     bool
+	IsRequired  bool
 }
 
 type settingsWorkspaceData struct {
-	Editor  common_workspace.DataUISection
-	Project common_workspace.DataUISection
-	Plugins []editor_plugin.PluginInfo
+	Editor, Project inspectorPage
+	Plugins         []editor_plugin.PluginInfo
+	Extensions      []editor_plugin.LuaExtension
+	ExtensionError  string
+	InstallStatus   string
+	Workspaces      []workspaceRowData
+	Shortcuts       []shortcutSectionData
 }
 
-func (w *SettingsWorkspace) Initialize(host *engine.Host, editor SettingsWorkspaceEditorInterface) {
-	w.editor = editor
-	w.editorSettings = editor.Settings()
-	w.projectSettings = &editor.Project().Settings
-	w.CommonWorkspace.InitializeWithUI(host, uiFile, w.uiData(), w.funcMap())
+func (w *SettingsWorkspace) ID() string          { return ID }
+func (w *SettingsWorkspace) DisplayName() string { return DisplayName }
+func (w *SettingsWorkspace) IsRequired() bool    { return true }
+
+func (w *SettingsWorkspace) Initialize(ed editor_workspace.WorkspaceEditorInterface) error {
+	host := ed.Host()
+	w.editor = ed
+	w.editorSettings = ed.Settings()
+	w.projectSettings = &ed.Project().Settings
+	if err := w.CommonWorkspace.InitializeWithUI(host, uiFile, w.uiData(), w.funcMap()); err != nil {
+		return err
+	}
+	w.tooltips.Init(&w.UiMan)
 	w.reloadedUI()
 	w.editor.Events().OnContentRemoved.Add(func(ids []string) {
 		for i := range ids {
 			if ids[i] == w.projectSettings.EntryPointStage {
 				w.projectSettings.EntryPointStage = ""
-				w.projectSettings.Save(w.editor.Project().FileSystem())
+				if err := w.projectSettings.Save(w.editor.Project().FileSystem()); err == nil {
+					w.projectBeforeEdit = nil
+				}
 				w.RequestReload()
 			}
 		}
 	})
+	return nil
+}
+
+func (w *SettingsWorkspace) Shutdown() {
+	defer tracing.NewRegion("SettingsWorkspace.Shutdown").End()
+	w.closePackageDialog()
+	w.stopShortcutCapture()
+	w.tooltips = common_workspace.RowTooltips{}
+	w.CommonShutdown()
+}
+
+func (w *SettingsWorkspace) Blur() {
+	w.tooltips.Hide()
+	w.CommonWorkspace.Blur()
+}
+
+func (w *SettingsWorkspace) IsFocusedOnInput() bool {
+	return w.isSettingKeybinding || w.CommonWorkspace.IsFocusedOnInput()
 }
 
 func (w *SettingsWorkspace) Open() {
 	defer tracing.NewRegion("SettingsWorkspace.Open").End()
+	w.geometryOnOpen = w.projectSettings.VirtualizedGeometry.Normalized()
 	if w.reloadRequested {
 		w.ReloadUI(uiFile, w.uiData(), w.funcMap())
 		w.reloadedUI()
 	}
 	w.CommonOpen()
-	w.projectSettingsBox.UI.Show()
-	w.editorSettingsBox.UI.Hide()
-	w.pluginSettingsBox.UI.Hide()
-	w.resetLeftEntrySelection()
-	for _, e := range w.Doc.GetElementsByClass("edPanelBgHoverable") {
-		if e.InnerLabel().Text() == "Project Settings" {
-			w.Doc.SetElementClasses(e, "edPanelBgHoverable", "selected")
-			break
-		}
-	}
+	w.loadInputMap(false)
+	grid := w.element("ShowGrid")
+	grid.UI.ToCheckbox().SetCheckedWithoutEvent(w.editorSettings.ShowGrid)
+	w.syncToggle(grid)
+	w.refreshMCPStatus()
+	w.refreshStages()
+	w.reviewPackaging()
+	w.showPage(w.element("navProject"))
 }
 
 func (w *SettingsWorkspace) Close() {
 	defer tracing.NewRegion("SettingsWorkspace.Close").End()
+	w.closePackageDialog()
+	w.stopShortcutCapture()
+	w.tooltips.Hide()
+	w.maskSecrets()
 	w.CommonClose()
-	w.projectSettings.Save(w.editor.ProjectFileSystem())
+	if err := w.saveProjectSettings(); err != nil {
+		slog.Error("Saving project settings", "error", err)
+	}
 	w.editor.UpdateSettings()
+}
+
+func (w *SettingsWorkspace) saveProjectSettings() error {
+	s := w.projectSettings.VirtualizedGeometry.Normalized()
+	if s != w.projectSettings.VirtualizedGeometry {
+		w.projectSettings.VirtualizedGeometry = s
+		w.RequestReload()
+	}
+	if err := w.projectSettings.Save(w.editor.ProjectFileSystem()); err != nil {
+		return err
+	}
+	if w.Host != nil && w.Host.PixelsPerUnit() != w.projectSettings.PixelsPerUnit {
+		data_binding_renderer.ApplyProjectPPU(w.Host, w.editor.StageView().Manager(), w.projectSettings.PixelsPerUnit)
+	}
+	w.projectBeforeEdit = nil
+	if w.geometryOnOpen != s {
+		w.Host.MeshCache().SetGeometrySettings(s)
+		if w.geometryOnOpen.Enabled != s.Enabled || w.geometryOnOpen.MinimumTriangles != s.MinimumTriangles {
+			if err := editor_workspace.RebuildVirtualizedGeometry(w.editor, ""); err != nil {
+				return err
+			}
+		}
+	}
+	w.geometryOnOpen = s
+	return nil
+}
+
+// Ordinary inspector fields are persisted when switching away from Settings.
+// A window close while this tab is active bypasses that lifecycle event.
+func (w *SettingsWorkspace) UnsavedChanges() []editor_workspace.PendingChange {
+	var items []editor_workspace.PendingChange
+	if w.projectBeforeEdit != nil && !reflect.DeepEqual(w.projectBeforeEdit, projectGroups(w.projectSettings)) {
+		items = append(items, editor_workspace.PendingChange{Name: "Project settings", Save: func(done func(error)) {
+			done(w.saveProjectSettings())
+		}})
+	}
+	if w.editorBeforeEdit != nil && !reflect.DeepEqual(w.editorBeforeEdit, editorGroups(w.editorSettings)) {
+		items = append(items, editor_workspace.PendingChange{Name: "Editor preferences", Save: func(done func(error)) {
+			done(w.saveEditorSettings())
+		}})
+	}
+	if w.inputs.dirty {
+		cfg, err := w.inputs.config()
+		if err != nil || !reflect.DeepEqual(cfg, w.inputs.saved) {
+			items = append(items, editor_workspace.PendingChange{Name: "Input actions", Save: func(done func(error)) {
+				done(w.saveInputMap())
+			}})
+		}
+	}
+	return items
+}
+
+func (w *SettingsWorkspace) EditorSettingsSaved() { w.editorBeforeEdit = nil }
+
+func (w *SettingsWorkspace) saveEditorSettings() error {
+	err := w.editorSettings.Save()
+	if err == nil {
+		w.EditorSettingsSaved()
+	}
+	return err
 }
 
 func (w *SettingsWorkspace) Hotkeys() []common_workspace.HotKey {
@@ -125,46 +241,161 @@ func (w *SettingsWorkspace) Hotkeys() []common_workspace.HotKey {
 
 func (w *SettingsWorkspace) RequestReload() { w.reloadRequested = true }
 
-func (w *SettingsWorkspace) resetLeftEntrySelection() {
-	for _, elm := range w.Doc.GetElementsByClass("edPanelBgHoverable") {
-		w.Doc.SetElementClassesWithoutApply(elm, "edPanelBgHoverable")
+func (w *SettingsWorkspace) ContentGuidChanged(project.ContentGuidChange) { w.RequestReload() }
+
+// toggleWorkspaceEnabled toggles a non-required workspace's enabled flag.
+// Required workspaces don't render a checkbox in the template, so this
+// handler never sees them — the registry-side IsRequired check is just
+// belt-and-suspenders against a malformed template.
+func (w *SettingsWorkspace) toggleWorkspaceEnabled(e *document.Element) {
+	defer tracing.NewRegion("SettingsWorkspace.toggleWorkspaceEnabled").End()
+	idx, err := strconv.Atoi(e.Attribute("data-idx"))
+	if err != nil || idx < 0 || idx >= len(w.editorSettings.Workspaces) {
+		return
 	}
+	cfg := &w.editorSettings.Workspaces[idx]
+	if ws, ok := w.registeredWorkspace(cfg.ID); ok && ws.IsRequired() {
+		return // required: ignore and let reconcile force it back next pass
+	}
+	cfg.Enabled = !cfg.Enabled
+	w.applyWorkspaceChanges(false)
 }
 
-func (w *SettingsWorkspace) showProjectSettings(e *document.Element) {
-	defer tracing.NewRegion("SettingsWorkspace.showProjectSettings").End()
-	w.resetLeftEntrySelection()
-	w.Doc.SetElementClasses(e, "edPanelBgHoverable", "selected")
-	w.projectSettingsBox.UI.Show()
-	w.editorSettingsBox.UI.Hide()
-	w.pluginSettingsBox.UI.Hide()
+func (w *SettingsWorkspace) moveWorkspaceUp(e *document.Element) {
+	defer tracing.NewRegion("SettingsWorkspace.moveWorkspaceUp").End()
+	idx, err := strconv.Atoi(e.Attribute("data-idx"))
+	if err != nil || idx <= 0 || idx >= len(w.editorSettings.Workspaces) {
+		return
+	}
+	ws := w.editorSettings.Workspaces
+	ws[idx-1], ws[idx] = ws[idx], ws[idx-1]
+	w.applyWorkspaceChanges(true)
 }
 
-func (w *SettingsWorkspace) showEditorSettings(e *document.Element) {
-	defer tracing.NewRegion("SettingsWorkspace.showProjectSettings").End()
-	w.resetLeftEntrySelection()
-	w.Doc.SetElementClasses(e, "edPanelBgHoverable", "selected")
-	w.projectSettingsBox.UI.Hide()
-	w.editorSettingsBox.UI.Show()
-	w.pluginSettingsBox.UI.Hide()
+func (w *SettingsWorkspace) moveWorkspaceDown(e *document.Element) {
+	defer tracing.NewRegion("SettingsWorkspace.moveWorkspaceDown").End()
+	idx, err := strconv.Atoi(e.Attribute("data-idx"))
+	if err != nil || idx < 0 || idx >= len(w.editorSettings.Workspaces)-1 {
+		return
+	}
+	ws := w.editorSettings.Workspaces
+	ws[idx], ws[idx+1] = ws[idx+1], ws[idx]
+	w.applyWorkspaceChanges(true)
 }
 
-func (w *SettingsWorkspace) showPluginSettings(e *document.Element) {
-	defer tracing.NewRegion("SettingsWorkspace.showPluginSettings").End()
-	w.resetLeftEntrySelection()
-	w.Doc.SetElementClasses(e, "edPanelBgHoverable", "selected")
-	w.projectSettingsBox.UI.Hide()
-	w.editorSettingsBox.UI.Hide()
-	w.pluginSettingsBox.UI.Show()
+// applyWorkspaceChanges persists settings and asks the editor to reconcile
+// (which may shut down disabled workspaces, initialize newly-enabled ones,
+// and rebuild the menu bar tab strip).
+//
+// reloadUI=true triggers an immediate UI rebuild of the Workspaces panel so
+// reorder buttons feel responsive. Toggle handlers pass false because the
+// checkbox already updated the checkbox state visually.
+func (w *SettingsWorkspace) applyWorkspaceChanges(reloadUI bool) {
+	if err := w.saveEditorSettings(); err != nil {
+		slog.Error("failed to persist workspace settings", "error", err)
+	}
+	if c, ok := w.editor.(editorWorkspaceController); ok {
+		c.ApplyWorkspaceConfigChanges()
+	}
+	if reloadUI {
+		// Defer to next frame so we're not destroying the document from
+		// inside a click handler that's still iterating through the DOM.
+		w.Host.RunNextFrame(func() {
+			query := w.element("settingsSearch").UI.ToInput().Text()
+			w.ReloadUI(uiFile, w.uiData(), w.funcMap())
+			w.reloadedUI()
+			w.element("settingsSearch").UI.ToInput().SetTextWithoutEvent(query)
+			w.CommonOpen()
+			w.refreshStages()
+			w.filterSettings(nil)
+		})
+	}
 }
 
 func (w *SettingsWorkspace) valueChanged(e *document.Element) {
 	defer tracing.NewRegion("SettingsWorkspace.valueChanged").End()
-	if w.editorSettingsBox.UI.Entity().IsActive() {
+	path := e.Attribute("data-path")
+	if strings.HasPrefix(path, "MCP.") {
+		w.mcpValueChanged(e)
+	} else if e.Attribute("data-page") == "project" {
+		if w.projectBeforeEdit == nil {
+			w.projectBeforeEdit = projectGroups(w.projectSettings)
+		}
+		if path == "WebChunkSizeMB" {
+			v, err := strconv.ParseUint(e.UI.ToInput().Text(), 10, 32)
+			if err != nil || v == 0 {
+				w.setHelp("Invalid web archive chunk size", "Enter a positive whole number of megabytes.")
+				e.UI.ToInput().SetTextWithoutEvent(strconv.FormatUint(uint64(w.projectSettings.EffectiveWebChunkSizeMB()), 10))
+				return
+			}
+			w.projectSettings.WebChunkSizeMB = uint32(v)
+		} else if path == "PixelsPerUnit" {
+			v, err := strconv.ParseFloat(e.UI.ToInput().Text(), 32)
+			if err != nil || !textures.ValidPPU(float32(v)) {
+				w.setHelp("Invalid pixels per unit", "Enter a positive number.")
+				e.UI.ToInput().SetTextWithoutEvent(strconv.FormatFloat(float64(w.projectSettings.PixelsPerUnit), 'f', -1, 32))
+				return
+			}
+			w.projectSettings.PixelsPerUnit = float32(v)
+		} else {
+			common_workspace.SetObjectValueFromUI(w.projectSettings, e)
+		}
+		if strings.HasPrefix(path, "Display.") || path == "PreviewPresets" {
+			if err := w.projectSettings.ValidateDisplay(); err != nil {
+				w.setHelp("Invalid display settings", err.Error())
+			} else {
+				w.fieldHelp(e)
+			}
+		}
+		if path == "KeepAssets" {
+			w.packageDelay = .18
+		}
+		if path == "Name" && w.page == "project" && w.element("settingsSearch").UI.ToInput().Text() == "" {
+			w.element("scope").InnerLabel().SetText(w.projectSettings.Name)
+		}
+	} else {
+		if w.editorBeforeEdit == nil {
+			w.editorBeforeEdit = editorGroups(w.editorSettings)
+		}
 		common_workspace.SetObjectValueFromUI(w.editorSettings, e)
-	} else if w.projectSettingsBox.UI.Entity().IsActive() {
-		common_workspace.SetObjectValueFromUI(w.projectSettings, e)
+		switch path {
+		case "EditorCamera.ViewDistance":
+			camera := &w.editorSettings.EditorCamera
+			if distance := camera.EffectiveViewDistance(); camera.ViewDistance != distance {
+				camera.ViewDistance = distance
+				w.RequestReload()
+			}
+			view := w.editor.StageView()
+			display := view.ViewportDisplay()
+			display.ViewDistance = camera.ViewDistance
+			if err := view.SetViewportDisplay(display); err != nil {
+				slog.Error("Applying editor view distance", "error", err)
+			}
+		case "ShowGrid":
+			w.editorSettings.ViewportGrid.Visible = w.editorSettings.ShowGrid
+			w.editor.StageView().SetGridVisible(w.editorSettings.ShowGrid)
+		}
 	}
+	if e.UI.Type() == ui.ElementTypeCheckbox {
+		w.syncToggle(e)
+	}
+}
+
+func (w *SettingsWorkspace) mcpValueChanged(e *document.Element) {
+	defer tracing.NewRegion("SettingsWorkspace.mcpValueChanged").End()
+	common_workspace.SetObjectValueFromUI(w.editorSettings, e)
+	w.editorSettings.NormalizeMCP()
+	w.syncMCPInputs()
+	w.editor.UpdateSettings()
+	w.refreshMCPStatus()
+}
+
+func (w *SettingsWorkspace) rotateMCPKey(*document.Element) {
+	defer tracing.NewRegion("SettingsWorkspace.rotateMCPKey").End()
+	w.editorSettings.MCP.APIKey = editor_settings.GenerateMCPKey()
+	w.syncMCPInputs()
+	w.editor.UpdateSettings()
+	w.refreshMCPStatus()
 }
 
 func (w *SettingsWorkspace) openPluginWebsite(e *document.Element) {
@@ -195,9 +426,18 @@ func (w *SettingsWorkspace) togglePlugin(e *document.Element) {
 		}
 		// Note: Re-enabling Git plugins would require re-adding their URL,
 		// so we don't handle that case here
-	} else {
-		// Handle local plugins normally
-		plugin.Config.Enabled = !plugin.Config.Enabled
+		return
+	}
+
+	// Local plugin: flip in-memory state AND persist to plugin.json
+	// immediately. The RecompileWithPlugins flow only writes plugin.json
+	// for *enabled* plugins (it skips disabled ones in its main loop), so
+	// without this disk write a disable never sticks across editor sessions
+	// and the user would have to hand-edit the file.
+	plugin.Config.Enabled = !plugin.Config.Enabled
+	if err := editor_plugin.UpdatePluginConfigState(*plugin); err != nil {
+		slog.Error("failed to persist plugin enabled state",
+			"name", plugin.Config.Name, "package", plugin.Config.PackageName, "error", err)
 	}
 }
 
@@ -219,18 +459,15 @@ func (w *SettingsWorkspace) recompileEditor(*document.Element) {
 		slog.Warn("the editor is already in the process of recompiling, please wait")
 		return
 	}
-	pluginsChanged := len(w.plugins) != len(w.pluginInitStates)
-	if !pluginsChanged {
-		for i := 0; i < len(w.plugins) && i < len(w.pluginInitStates) && !pluginsChanged; i++ {
-			pluginsChanged = w.pluginInitStates[i] != w.plugins[i].Config.Enabled
-		}
-	}
-	if !pluginsChanged {
-		slog.Warn("plugin settings have not changed, no reason to recompile")
+	// An explicit rebuild also picks up source edits and retries failed builds
+	// without requiring a change to the enabled set.
+	r, ok := w.editor.(editorRecompiler)
+	if !ok {
+		slog.Error("editor does not support plugin recompilation")
 		return
 	}
 	w.recompiling = true
-	err := w.editor.RecompileWithPlugins(w.plugins, func(err error) {
+	err := r.RecompileWithPlugins(w.plugins, func(err error) {
 		w.recompiling = false
 	})
 	if err != nil {
@@ -262,6 +499,12 @@ func (w *SettingsWorkspace) addPluginFromGit(e *document.Element) {
 	gitURL := gitUrlElement.UI.ToInput().Text()
 	if gitURL == "" {
 		slog.Warn("Git URL is empty")
+		return
+	}
+
+	r, ok := w.editor.(editorRecompiler)
+	if !ok {
+		slog.Error("editor does not support plugin recompilation")
 		return
 	}
 
@@ -303,13 +546,8 @@ func (w *SettingsWorkspace) addPluginFromGit(e *document.Element) {
 
 	// Refresh the plugins list and recompile immediately
 	w.plugins = editor_plugin.AvailablePlugins()
-	w.pluginInitStates = make([]bool, len(w.plugins))
-	for i := range w.plugins {
-		w.pluginInitStates[i] = w.plugins[i].Config.Enabled
-	}
-
 	w.recompiling = true
-	if err := w.editor.RecompileWithPlugins(w.plugins, func(err error) {
+	if err := r.RecompileWithPlugins(w.plugins, func(err error) {
 		w.recompiling = false
 		if err != nil {
 			slog.Error("failed to compile the editor", "error", err)
@@ -338,39 +576,135 @@ func (w *SettingsWorkspace) addPluginFromGit(e *document.Element) {
 func (w *SettingsWorkspace) uiData() settingsWorkspaceData {
 	defer tracing.NewRegion("SettingsWorkspace.uiData").End()
 	w.plugins = editor_plugin.AvailablePlugins()
-	w.pluginInitStates = make([]bool, len(w.plugins))
-	for i := range w.plugins {
-		w.pluginInitStates[i] = w.plugins[i].Config.Enabled
+	var problem string
+	if controller, ok := w.editor.(extensionController); ok {
+		w.extensions, problem = controller.LuaExtensions()
 	}
-	listings := map[string][]ui.SelectOption{}
-	cache := w.editor.Project().CacheDatabase()
 	return settingsWorkspaceData{
-		Editor: common_workspace.ReflectUIStructure(cache,
-			w.editorSettings, "", listings),
-		Project: common_workspace.ReflectUIStructure(cache,
-			w.projectSettings, "", listings),
-		Plugins: w.plugins,
+		Editor:         inspectorPage{"editor", editorGroups(w.editorSettings)},
+		Project:        inspectorPage{"project", projectGroups(w.projectSettings)},
+		Plugins:        w.plugins,
+		Extensions:     w.extensions,
+		ExtensionError: problem,
+		InstallStatus:  w.luaInstallStatus,
+		Workspaces:     w.buildWorkspaceRows(),
+		Shortcuts:      w.buildShortcutSections(),
 	}
+}
+
+// buildWorkspaceRows joins the persisted settings.Workspaces order with the
+// live registry to produce display data for the Workspaces panel. Settings
+// is the source of truth for order; if settings is empty the registry's
+// registration order is used as a fallback (the editor reconcile step
+// should have populated settings during postProjectLoad, but render before
+// that should still produce a sensible list).
+func (w *SettingsWorkspace) buildWorkspaceRows() []workspaceRowData {
+	rows := make([]workspaceRowData, 0, len(w.editorSettings.Workspaces))
+	for _, cfg := range w.editorSettings.Workspaces {
+		ws, ok := w.registeredWorkspace(cfg.ID)
+		if !ok {
+			// Stale entry — show id only so the user knows it exists, but
+			// it's effectively unmanageable until the workspace is restored.
+			rows = append(rows, workspaceRowData{
+				ID:          cfg.ID,
+				DisplayName: cfg.ID + " (missing)",
+				Enabled:     cfg.Enabled,
+				IsRequired:  false,
+			})
+			continue
+		}
+		rows = append(rows, workspaceRowData{
+			ID:          cfg.ID,
+			DisplayName: ws.DisplayName(),
+			Enabled:     cfg.Enabled,
+			IsRequired:  ws.IsRequired(),
+		})
+	}
+	return rows
+}
+
+func (w *SettingsWorkspace) registeredWorkspace(id string) (editor_workspace.Workspace, bool) {
+	if registry, ok := w.editor.(interface {
+		RegisteredWorkspace(string) (editor_workspace.Workspace, bool)
+	}); ok {
+		return registry.RegisteredWorkspace(id)
+	}
+	return editor_workspace_registry.Get(id)
 }
 
 func (w *SettingsWorkspace) funcMap() map[string]func(*document.Element) {
 	return map[string]func(*document.Element){
-		"showProjectSettings":   w.showProjectSettings,
-		"showEditorSettings":    w.showEditorSettings,
-		"showPluginSettings":    w.showPluginSettings,
-		"valueChanged":          w.valueChanged,
-		"openPluginWebsite":     w.openPluginWebsite,
-		"togglePlugin":          w.togglePlugin,
-		"clickOpenPlugins":      w.clickOpenPlugins,
-		"recompileEditor":       w.recompileEditor,
-		"addPluginFromGit":      w.addPluginFromGit,
+		"showPage":               w.showPage,
+		"filterSettings":         w.filterSettings,
+		"toggleGroup":            w.toggleGroup,
+		"jumpToGroup":            w.jumpToGroup,
+		"fieldHelp":              w.fieldHelp,
+		"toggleSecret":           w.toggleSecret,
+		"valueChanged":           w.valueChanged,
+		"showPackaging":          w.showPackaging,
+		"previewCrash":           w.previewCrash,
+		"openPluginWebsite":      w.openPluginWebsite,
+		"togglePlugin":           w.togglePlugin,
+		"toggleExtension":        w.toggleExtension,
+		"installLua":             w.installLua,
+		"clickOpenPlugins":       w.clickOpenPlugins,
+		"recompileEditor":        w.recompileEditor,
+		"addPluginFromGit":       w.addPluginFromGit,
+		"toggleWorkspaceEnabled": w.toggleWorkspaceEnabled,
+		"moveWorkspaceUp":        w.moveWorkspaceUp,
+		"moveWorkspaceDown":      w.moveWorkspaceDown,
+		"rotateMCPKey":           w.rotateMCPKey,
+		"captureShortcut":        w.captureShortcut,
+		"clearShortcut":          w.clearShortcut,
+		"resetShortcut":          w.resetShortcut,
+		"resetShortcuts":         w.resetShortcuts,
+		"exportShortcuts":        w.exportShortcuts,
+		"importShortcuts":        w.importShortcuts,
+		"editInputMap":           w.editInputMap,
+		"inputChanged":           w.inputChanged,
+	}
+}
+
+func (w *SettingsWorkspace) previewCrash(*document.Element) {
+	if err := crashreport.Preview(w.projectSettings.CrashReporting, w.projectSettings.Name); err != nil {
+		slog.Error("Preview crash report", "error", err)
+		w.setHelp("Crash reporting", err.Error())
 	}
 }
 
 func (w *SettingsWorkspace) reloadedUI() {
 	defer tracing.NewRegion("SettingsWorkspace.reloadedUI").End()
+	w.setupProjectSelectors()
+	w.tooltips.Bind(w.Doc, "propertyRow", "listRow", "shortcutRow", "actionRow")
 	w.reloadRequested = false
-	w.projectSettingsBox, _ = w.Doc.GetElementById("projectSettingsBox")
-	w.editorSettingsBox, _ = w.Doc.GetElementById("editorSettingsBox")
-	w.pluginSettingsBox, _ = w.Doc.GetElementById("pluginSettingsBox")
+	if w.collapsed == nil {
+		w.collapsed = make(map[string]bool)
+	}
+	w.element("BatteryRefreshRate").UI.SetDisabled(!w.editorSettings.UseBatteryRefreshRate)
+	if w.inputs.revision != "" {
+		w.showInputMap()
+	}
+}
+
+func (w *SettingsWorkspace) refreshMCPStatus() {
+	if status, ok := w.editor.(interface{ MCPStatus() string }); ok && w.Doc != nil {
+		if e := w.element("mcpStatus"); e != nil {
+			e.InnerLabel().SetText(status.MCPStatus())
+		}
+	}
+}
+
+func (w *SettingsWorkspace) syncMCPInputs() {
+	if w.Doc == nil {
+		return
+	}
+	if elm, ok := w.Doc.GetElementById("MCP.Enabled"); ok && elm.UI != nil {
+		elm.UI.ToCheckbox().SetCheckedWithoutEvent(w.editorSettings.MCP.Enabled)
+	}
+	if elm, ok := w.Doc.GetElementById("MCP.Port"); ok && elm.UI != nil {
+		elm.UI.ToInput().SetTextWithoutEvent(strconv.Itoa(int(w.editorSettings.MCP.Port)))
+	}
+	if elm, ok := w.Doc.GetElementById("MCP.APIKey"); ok && elm.UI != nil {
+		elm.UI.ToInput().SetTextWithoutEvent(w.editorSettings.MCP.APIKey)
+	}
 }

@@ -3,101 +3,135 @@
 /******************************************************************************/
 /* bootstrap_game.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package bootstrap
 
 import (
-	"kaijuengine.com/build"
-	"kaijuengine.com/engine"
-	"kaijuengine.com/engine/host_container"
-	"kaijuengine.com/engine/systems/logging"
-	"kaijuengine.com/matrix"
-	"kaijuengine.com/platform/profiler"
-	"kaijuengine.com/plugins"
-	"kaijuengine.com/tools/html_preview"
+	"cmp"
+	"encoding/json"
 	"log/slog"
 	"runtime"
 	"time"
+
+	"kaijuengine.com/build"
+	"kaijuengine.com/engine"
+	"kaijuengine.com/engine/display"
+	"kaijuengine.com/engine/host_container"
+	"kaijuengine.com/engine/systems/crashreport"
+	"kaijuengine.com/engine/systems/logging"
+	"kaijuengine.com/matrix"
+	"kaijuengine.com/platform/windowing"
+	"kaijuengine.com/plugins"
 )
 
 var containerCleanedUp, hostCleanedUp, windowCleanedUp bool
 
-func bootstrapLoop(logStream *logging.LogStream, game GameInterface, platformState any) {
+type initialWindow struct {
+	title               string
+	width, height, x, y int
+}
+
+func gameWindow(game GameInterface) initialWindow {
+	win, _ := windowRequest(game)
+	return win
+}
+
+func windowRequest(game GameInterface) (initialWindow, display.Size) {
+	win := initialWindow{title: build.Title.String(), x: -1, y: -1}
+	if p, ok := game.(WindowTitleProvider); ok {
+		win.title = cmp.Or(p.WindowTitle(), win.title)
+	}
+	if p, ok := game.(WindowGeometryProvider); ok {
+		win.width, win.height, win.x, win.y = p.WindowGeometry()
+	}
+	requested := display.Size{Width: win.width, Height: win.height}
+	if win.width <= 0 {
+		win.width = engine.DefaultWindowWidth
+	}
+	if win.height <= 0 {
+		win.height = engine.DefaultWindowHeight
+	}
+	return win, requested
+}
+
+func bootstrapLoop(logStream *logging.LogStream, game GameInterface, platformState any) error {
+	crashreport.Breadcrumb("Opening content database")
 	adb, err := game.ContentDatabase()
 	if err != nil {
 		slog.Error("failed to start the game, could not access the content database")
-		return
+		return err
 	}
-	container := host_container.New(build.Title.String(), logStream, adb)
+	win, requested := windowRequest(game)
+	container := host_container.New(win.title, logStream, adb)
+	if p, ok := game.(PresentModeProvider); ok {
+		container.Host.InitialPresentMode = p.InitialPresentMode()
+	}
+	if runtime.GOOS != "android" && runtime.GOOS != "ios" && adb.Exists(display.AssetKey) {
+		raw, err := adb.Read(display.AssetKey)
+		if err != nil {
+			return err
+		}
+		var settings display.Settings
+		if err = json.Unmarshal(raw, &settings); err != nil {
+			return err
+		}
+		config, err := settings.Parse()
+		if err != nil {
+			return err
+		}
+		container.Host.GameDisplay = &windowing.GameDisplay{Config: config, Code: requested}
+	}
+	if preview, ok := game.(interface{ RayTracingPreview() bool }); ok {
+		container.Host.RayTracingPreview = preview.RayTracingPreview()
+	}
+	if p, ok := game.(WindowScalingProvider); ok {
+		container.Host.AutomaticWindowScaling = p.AutomaticWindowScaling()
+	}
 	container.RunFunction(func() {
 		container.Host.Window.EnableRawMouseInput()
+		initExternalGameService()
 		initExternalGameServiceRuntime(container.Host)
-		container.Host.PrimaryCamera().SetPosition(matrix.Vec3{0, 0, 5})
-		if build.Debug {
-			profiler.SetupConsole(container.Host)
-			html_preview.SetupConsole(container.Host)
+		if build.Ai_driver {
+			startAIDriver(container.Host)
 		}
+		container.Host.PrimaryCamera().SetPosition(matrix.Vec3{0, 0, 5})
+		setupDebugTools(container.Host)
 		plugins.GamePluginRegistry = append(plugins.GamePluginRegistry, game.PluginRegistry()...)
+		crashreport.Breadcrumb("Launching application")
 		game.Launch(container.Host)
+		crashreport.Breadcrumb("Launch complete")
 		if build.Debug {
 			runtime.AddCleanup(container, func(s struct{}) { containerCleanedUp = true }, struct{}{})
 			runtime.AddCleanup(container.Host, func(s struct{}) { hostCleanedUp = true }, struct{}{})
 			runtime.AddCleanup(container.Host.Window, func(s struct{}) { windowCleanedUp = true }, struct{}{})
 		}
 	})
-	if runtime.GOOS == "android" {
-		go func() {
-			<-container.PrepLock    // Flush the prep lock
-			<-container.Host.Done() // Flush done lock
-		}()
-		// ALooper controls this thread and needs to be bound to this thread,
-		// so the container needs to run on this thread.
-		container.Run(engine.DefaultWindowWidth, engine.DefaultWindowHeight,
-			-1, -1, platformState)
-	} else {
-		go container.Run(engine.DefaultWindowWidth, engine.DefaultWindowHeight,
-			-1, -1, platformState)
-		<-container.PrepLock
-		initExternalGameService()
-		<-container.Host.Done()
-	}
-	terminateExternalGameService()
+	// Run owns the window thread through teardown. Its return also covers
+	// initialization failures, which never produce a first frame or Host.Done.
+	defer terminateExternalGameService()
+	return container.Run(win.width, win.height, win.x, win.y, platformState)
 }
 
-func bootstrapInternal(logStream *logging.LogStream, game GameInterface, platformState any) {
-	bootstrapLoop(logStream, game, platformState)
+func bootstrapInternal(logStream *logging.LogStream, game GameInterface, platformState any) error {
+	params := engine.LaunchParams
+	if runtime.GOOS != "js" && params.IntegrationTest == "" && !params.AutoTest && !build.Ai_driver {
+		c, title := crashreport.Game, build.Title.String()
+		if editor, ok := game.(interface{ CrashReporting() crashreport.Config }); build.Editor && ok {
+			c = editor.CrashReporting()
+			title = "Kaiju Editor"
+		}
+		if !build.Debug || c.Debug {
+			if err := crashreport.Start(c, title); err != nil {
+				slog.Warn("Crash reporter unavailable", "error", err)
+			}
+		}
+	}
+	if err := bootstrapLoop(logStream, game, platformState); err != nil {
+		crashreport.Failure("Engine startup failed")
+		return err
+	}
 	if waitForCleanup {
 		runtime.GC()
 		for !containerCleanedUp {
@@ -116,4 +150,5 @@ func bootstrapInternal(logStream *logging.LogStream, game GameInterface, platfor
 			runtime.GC()
 		}
 	}
+	return nil
 }

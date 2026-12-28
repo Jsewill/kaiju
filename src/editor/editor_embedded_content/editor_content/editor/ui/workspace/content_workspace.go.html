@@ -1,211 +1,162 @@
 <!DOCTYPE html>
-<html>
-	<head>
-		<style>
-			#ftdePrompt {
-				position: absolute;
-				width: 400px;
-				left: 15em;
-				top: 3.5em;
-				color: white;
-				background-color: #682A2D;
-				border: 5px solid #575757;
-				border-radius: 5px;
-				text-align: center;
-				z-index: 20;
-			}
-			#ftdeArrow {
-				position: absolute;
-				color: white;
-				top: 1em;
-				font-size: 2em;
-				text-align: left;
-			}
-			.content {
-				top: var(--ed-menu-bar-height);
-				width: 100%;
-				height: calc(100% - var(--ed-menu-bar-height) - var(--ed-status-bar-height));
-			}
-			.left {
-				padding: 0 5px;
-				width: 15em;
-				height: 100%;
-				overflow-y: scroll;
-				border-right: 2px solid black;
-			}
-			.center {
-				width: calc(100% - 32em);
-				height: 100%;
-				padding: 10px;
-				overflow-y: scroll;
-			}
-			.right {
-				width: 17em;
-				height: 100%;
-				overflow-y: scroll;
-				border-left: 2px solid black;
-			}
-			#rightBody {
-				width: 100%;
-				height: 100%;
-				color: white;
-				overflow-y: scroll;
-			}
-			
-			input {
-				width: 100%;
-				height: 2em;
-				margin: 0.5em 0;
-			}
-			.entry {
-				width: 10em;
-				height: 12em;
-				margin-right: 5px;
-				margin-bottom: 5px;
-				background-color: #282828;
-				color: #AAA;
-			}
-			.entry .wide {
-				width: 100%;
-				height: 2em;
-				margin-right: 0;
-				margin-bottom: 0;
-			}
-			.entryLabel .wide {
-				width: 100%;
-				padding-left: 20px;
-			}
-			.entry:hover {
-				background-color: #575757;
-				color: white;
-			}
-			.entry .selected {
-				background-color: #575757;
-				color: white;
-			}
-			.preview {
-				width: 10em;
-				height: 10em;
-			}
-			.preview .wide {
-				display: none;
-			}
-			.entryTag {
-				margin-bottom: 0.25em;
-			}
-			.entryTag span {
-				width: calc(100% - 2.5em);
-				margin-left: 5px;
-			}
-			.entryTag button {
-				width: 2em;
-				height: 2em;
-				font-size: 1em;
-			}
-			#entryTags {
-				width: 100%;
-				border: 2px solid #575757;
-				background-color: #121212;
-				margin-bottom: 0.25em;
-			}
-			#addTagbtn {
-				left: 50%;
-				transform: translateX(-50%);
-			}
-			#newTagHint {
-				width: 100%;
-				height: 10em;
-				overflow-y: scroll;
-				border: 2px solid #575757;
-				background-color: #121212;
-			}
-			.tagHint { color: #AAA; background-color: #121212; }
-			.tagHint:hover { color: white; background-color: #575757; }
-			.typeThumb {
-				position: absolute;
-				width: 16px;
-				height: 16px;
-				top: 0;
-				left: 0;
-				z-index: 1;
-			}
-			#tooltip {
-				position: absolute;
-				padding: 5px;
-				background-color: #282828;
-				border: 2px solid white;
-				color: #AAA;
-				top: 0;
-				left: 0;
-				z-index: 20;
-			}
-			#multiSelectNote {
-				text-align: center;
-			}
-		</style>
-	</head>
-	<body>
-		<div class="content">
-			<div class="left edPanelBg">
-				<input type="text" placeholder="Content search..." onchange="inputFilter" />
-				<div class="filterBtn" onclick="clickImport">
-					<img src="editor/textures/icons/plus.png" />
-					<span>Import content...</span>
+<html data-kaiju-trim-indent>
+<head>
+	<link rel="stylesheet" href="kaiju:theme" />
+	<link rel="stylesheet" href="editor/ui/base.css" />
+	<link rel="stylesheet" href="editor/ui/workspace/content_workspace.css" />
+</head>
+<body>
+	<img id="terrainDragPreview" src="editor/textures/icons/file.png" />
+	<div class="library">
+		<div class="sidebar">
+			<div class="edPanelTitle"><span class="icon">&#xE2C8;</span><span>Content</span></div>
+			<div class="edSearch inset">
+				<input id="contentSearch" type="text" placeholder="Search content" onchange="inputFilter" />
+				<span class="icon">&#xE8B6;</span>
+			</div>
+			<div id="contentError">Could not open asset.</div>
+			<div class="section"><span>Folders</span><button class="icon bare" onclick="chooseFolder" title="Browse folders">&#xE2C8;</button></div>
+			<div id="folders">
+				<div id="folderTemplate" class="row" onclick="selectFolder" onrightclick="folderCompression"><span class="icon">&#xE2C7;</span><span class="rowName">Folder</span></div>
+			</div>
+			<div class="section ruled">Asset type</div>
+			<div id="allTypes" class="row" onclick="allTypes"><span class="icon">&#xE5C3;</span><span class="rowName">All types</span><span class="count">0</span></div>
+			{{range $name, $count := .Filters}}
+			<div class="row" group="type" data-type="{{$name}}" onclick="clickFilter"><span class="icon">&#xE24D;</span><span class="rowName">{{$name}}</span><span class="count">0</span></div>
+			{{end}}
+			<div class="section ruled"><span>Tags</span><button class="icon bare" onclick="toggleTagSearch" title="Find tag">&#xE8B6;</button></div>
+			<input id="tagSearch" class="edSearch inset" type="text" placeholder="Find tag" onchange="tagFilter" />
+			<div id="tagFilterList">
+				<div id="tagFilterTemplate" class="row" group="tag" onclick="clickFilter" onrightclick="rightClickTag"><span class="icon">&#xE892;</span><span class="rowName">Tag</span><span class="count">0</span></div>
+			</div>
+		</div>
+		<div class="browser">
+			<div class="toolbar">
+				<div id="crumbs">
+					<div id="crumbTemplate" class="crumb" onclick="selectFolder"><span>Content</span><span class="icon">&#xE5CC;</span></div>
 				</div>
-				<div class="filterBtn" onclick="toggleListView">List view</div>
-				{{range $name , $count :=  .Filters}}
-				<span class="filterBtn" data-type="{{$name}}" onclick="clickFilter">{{$name}}</span>
-				{{end}}
-				<input type="text" placeholder="Tag search..." onchange="tagFilter" />
-				<div id="tagFilterList">
-					<span id="tagFilterTemplate" class="filterBtn" group="tag" data-tag="" onclick="clickFilter">Tag...</span>
-					{{range $tag , $count := .Tags}}
-					<span class="filterBtn" group="tag" data-tag="{{$tag}}" onclick="clickFilter">{{$tag}} {{$count}}</span>
-					{{end}}
+				<button id="compressionBrowser" onclick="openCompression" title="Review project texture download and GPU sizes">Compression...</button>
+				<div class="folderTool">
+					<button id="folderSettings" class="icon bare" onclick="folderSettings" onmouseenter="showFolderHint" onmouseleave="hideFolderHint" title="Folder settings">&#xE429;</button>
+					<div id="folderHint">Folder settings</div>
+				</div>
+				<div class="button action" onclick="newFolder" title="New folder"><span class="icon">&#xE2CC;</span><span class="actionLabel">New folder</span></div>
+				<button onclick="newRVT" title="Create a runtime virtual texture in this folder">New RVT</button>
+				<div id="addFiles" class="button action primary" onclick="clickImport"><span class="icon">&#xE145;</span><span>Add files</span></div>
+			</div>
+			<div class="viewBar" id="viewBar">
+				<div id="assetCount">0 assets</div>
+				<select id="sortBy" onchange="sortEntries">
+					<option value="name" selected>Name</option>
+					<option value="type">Type</option>
+					<option value="size">Size</option>
+					<option value="modified">Modified</option>
+				</select>
+				<button id="direction" class="icon bare" onclick="reverseSort" title="Reverse sort order">&#xE5D8;</button>
+				<button id="gridView" class="icon view active" onclick="toggleListView" title="Grid view">&#xE5C3;</button>
+				<button id="listView" class="icon view" onclick="toggleListView" title="List view">&#xE896;</button>
+			</div>
+			<div id="contentList" onclick="clickClearSelection">
+				<div id="entryTemplate" group="entry" class="entry" onclick="clickEntry" onmouseenter="entryMouseEnter" onmouseleave="entryMouseLeave" onmousemove="entryMouseMove" onrightclick="rightClickContent">
+					<div class="art">
+						<img class="preview" src="editor/textures/icons/file.png" />
+						<span class="fallback icon">&#xE24D;</span>
+					</div>
+					<div class="entryLabel">Asset</div>
+					<span class="icon typeIcon">&#xE24D;</span>
+					<span class="meshExpand" onclick="toggleMeshEntry">+</span>
+					<span class="kind">Type</span>
+					<span class="icon check">&#xE5CA;</span>
+					<span class="icon packageFlag">&#xE149;</span>
 				</div>
 			</div>
-			<div id="contentList" class="center edPanelBgDark" onclick="clickClearSelection">
-				<span id="entryTemplate" data-type="" group="entry" class="entry" onclick="clickEntry" onmouseenter="entryMouseEnter" onmouseleave="entryMouseLeave" onmousemove="entryMouseMove" onrightclick="rightClickContent">
-					<img class="preview" src="editor/textures/icons/file.png" />
-					<div class="entryLabel">Name...</div>
-					<img class="typeThumb" src="editor/textures/icons/file.png" />
-				</span>
+			<div id="empty">
+				<img class="terrain" src="editor/textures/project_terrain.png" />
+				<div id="emptyTitle">This folder is empty</div>
+				<div id="emptyHint">Add files to get started.</div>
+				<button id="emptyImport" class="primary" onclick="clickImport">Add files</button>
+				<button id="resetFilters" onclick="resetFilters">Clear filters</button>
 			</div>
-			<div class="right edPanelBg">
-				<div id="rightBody">
-					<div id="multiSelectNote">Multiple content selected!</div>
-					<input id="entryName" type="text" placeholder="Name..." onsubmit="submitName" />
-					<div class="centerText">Tags</div>
-					<div id="entryTags">
-						<div id="entryTagTemplate" class="entryTag">
-							<span>Tag...</span>
-							<button data-tag="" onclick="clickDeleteTag">X</button>
+		</div>
+		<div id="rightBody">
+			<div class="edPanelTitle detailsTitle"><span>Details</span><button class="icon bare" onclick="clickClearSelection" title="Clear selection">&#xE5CD;</button></div>
+			<div class="properties edFields">
+				<div id="multiSelectNote">Multiple assets selected</div>
+				<div id="identity">
+					<div id="hero" class="hero">
+						<img id="detailPreview" class="preview" src="editor/textures/icons/file.png" />
+						<span id="detailIcon" class="fallback icon">&#xE24D;</span>
+					</div>
+					<div class="label">Name</div>
+					<input id="entryName" type="text" placeholder="Name" onsubmit="submitName" />
+					<div class="label">Source</div>
+					<div id="sourcePath">Source</div>
+					<div class="stats">
+						<div class="propertyRow stat"><span>Type</span><span id="entryType">Type</span></div>
+						<div class="propertyRow stat"><span>Size</span><span id="entrySize">Size</span></div>
+						<div class="propertyRow stat"><span>Modified</span><span id="entryModified">Date</span></div>
+					</div>
+					<div id="svgMetadata">
+						<div class="label">SVG dimensions</div>
+						<div id="svgDimensions">Unspecified</div>
+						<div class="label">ViewBox</div>
+						<div id="svgViewBox">Unspecified</div>
+					</div>
+					<div id="svgError">Invalid SVG</div>
+					<div id="textureFilterSettings" style="width: 100%;">
+						<div class="label">Texture filter</div>
+						<select id="textureFilterMode" onchange="changeTextureFilter">
+							<option value="Inherit" selected>Inherit</option>
+							<option value="Linear">Linear</option>
+							<option value="Nearest">Nearest</option>
+						</select>
+						<div id="textureFilterStatus" class="label">Use the engine default</div>
+						<div id="virtualTextureSettings" style="width: 100%;">
+							<div class="label">Streaming virtual texture</div>
+							<select id="virtualTextureMode" onchange="changeVirtualTexture"></select>
+							<div id="virtualTextureStatus" class="label">Use the ordinary texture</div>
 						</div>
 					</div>
-					<input id="newTagInput" type="text" placeholder="Add new tag..." onchange="updateTagHint" onsubmit="submitNewTag" />
-					<div id="newTagHint">
-						<div id="tagHintTemplate" class="tagHint" onclick="clickTagHint">Hint tag name...</div>
+					<div id="textureSpriteSettings" style="width: 100%;">
+						<div class="propertyRow" style="margin-top: 6px;">
+							<label style="flex: 1;">Sprite Texture</label>
+							<input id="textureIsSprite" type="checkbox" onchange="toggleTextureIsSprite" />
+						</div>
+						<div id="textureSpriteSummary" class="label">No nine-slice or sprites configured</div>
+						<button id="textureCompression" style="width: 100%; margin-top: 4px;" data-scope="texture" onclick="openCompression">Edit Texture Compression...</button>
+      <button id="editSpriteBtn" style="width: 100%; margin-top: 4px;" onclick="openSpriteEditor">Edit Sprite &amp; Nine-Slice...</button>
 					</div>
-					<div id="audioPlayer">
-						<p>Audio player:</p>
-						<button onclick="clickPlayAudio">Play</button>
-						<span>000:00:00 - 000:00:00</span>
-						<input type="slider" onchange="changeAudioPosition" />
+					<div id="meshGeometrySettings" style="width: 100%;">
+						<div class="label">Virtualized Geometry</div>
+						<select id="meshGeometryMode" onchange="changeGeometry" title="Applies to the entire source mesh, including all submeshes">
+							<option value="Inherit" selected>Inherit</option>
+							<option value="Enabled">Enabled</option>
+							<option value="Disabled">Disabled</option>
+						</select>
+						<div id="meshGeometryStatus" class="label">Use folder or project setting</div>
 					</div>
-					<button onclick="clickOpenInEditor">Open in editor</button>
-					<button onclick="clickReimport">Reload</button>
-					<button onclick="clickDelete">Delete</button>
+				</div>
+				<div id="tagTitle" class="label">Tags</div>
+				<div id="entryTags">
+					<div id="entryTagTemplate" class="entryTag"><span>Tag</span><button class="icon bare" onclick="clickDeleteTag" title="Remove tag">&#xE5CD;</button></div>
+				</div>
+				<div id="addTag" onclick="showTagInput"><span class="icon">&#xE145;</span><span>Add tag</span></div>
+				<input id="newTagInput" type="text" placeholder="Add tag" onchange="updateTagHint" onsubmit="submitNewTag" />
+				<div id="tagError">Couldn’t save tags for one or more assets.</div>
+				<div id="newTagHint"><div id="tagHintTemplate" class="tagHint" onclick="clickTagHint">Tag</div></div>
+				<div id="audioPlayer">
+					<div class="label">Audio preview</div>
+					<button onclick="clickPlayAudio">Play</button>
+					<span>000:00:00 - 000:00:00</span>
+					<input type="slider" onchange="changeAudioPosition" />
 				</div>
 			</div>
+			<div class="actions">
+				<div class="button action" onclick="clickOpenInEditor"><span class="icon">&#xE89E;</span><span>Open in editor</span></div>
+				<button class="icon reload" onclick="clickReimport" title="Reload">&#xE5D5;</button>
+				<button class="icon more" onclick="moreActions" title="More actions">&#xE5D3;</button>
+			</div>
 		</div>
-		<div id="ftdePrompt">
-			<div id="ftdeArrow">&lt;</div>
-			<br />
-			<h1>Import some content</h1>
-			<p>
-				This is the content workspace, you can import content here by clicking on the "Import content..." button on the left.
-			</p>
-		</div>
-		<span id="tooltip">Tooltip...</span>
-	</body>
+	</div>
+</body>
 </html>

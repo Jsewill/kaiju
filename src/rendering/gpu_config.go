@@ -1,55 +1,39 @@
 /******************************************************************************/
 /* gpu_config.go                                                              */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
+
+import "kaijuengine.com/rendering/gpu_types"
 
 const (
 	GPUWholeSize = (^uintptr(0))
 )
 
-func depthFormatCandidates() []GPUFormat {
-	return []GPUFormat{GPUFormatX8D24UnormPack32,
-		GPUFormatD24UnormS8Uint, GPUFormatD32Sfloat,
-		GPUFormatD32SfloatS8Uint, GPUFormatD16Unorm,
-		GPUFormatD16UnormS8Uint,
+func depthFormatCandidates() []gpu_types.Format {
+	return []gpu_types.Format{gpu_types.FormatX8D24UnormPack32,
+		gpu_types.FormatD24UnormS8Uint, gpu_types.FormatD32Sfloat,
+		gpu_types.FormatD32SfloatS8Uint, gpu_types.FormatD16Unorm,
+		gpu_types.FormatD16UnormS8Uint,
 	}
 }
 
-func depthStencilFormatCandidates() []GPUFormat {
-	return []GPUFormat{GPUFormatD24UnormS8Uint,
-		GPUFormatD32SfloatS8Uint, GPUFormatD16UnormS8Uint,
+func depthStencilFormatCandidates() []gpu_types.Format {
+	return []gpu_types.Format{gpu_types.FormatD24UnormS8Uint,
+		gpu_types.FormatD32SfloatS8Uint, gpu_types.FormatD16UnormS8Uint,
+	}
+}
+
+// formatHasStencil reports whether the format carries a stencil component, i.e.
+// it is one of the combined depth/stencil formats. Such images must always have
+// their stencil aspect transitioned alongside depth.
+func formatHasStencil(f gpu_types.Format) bool {
+	switch f {
+	case gpu_types.FormatD24UnormS8Uint, gpu_types.FormatD32SfloatS8Uint, gpu_types.FormatD16UnormS8Uint:
+		return true
+	default:
+		return false
 	}
 }

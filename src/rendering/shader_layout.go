@@ -1,77 +1,36 @@
 /******************************************************************************/
 /* shader_layout.go                                                           */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
-	"kaijuengine.com/matrix"
 	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
 	"unsafe"
 
+	"kaijuengine.com/rendering/spirv"
 	"kaijuengine.com/rendering/vulkan_const"
 )
 
 const (
-	mat4Size       = int(unsafe.Sizeof(matrix.Mat4{}))
-	mat3Size       = int(unsafe.Sizeof(matrix.Mat3{}))
-	QuaternionSize = int(unsafe.Sizeof(matrix.Quaternion{}))
-	vec2Size       = int(unsafe.Sizeof(matrix.Vec2{}))
-	vec3Size       = int(unsafe.Sizeof(matrix.Vec3{}))
-	vec4Size       = int(unsafe.Sizeof(matrix.Vec4{}))
+	mat4Size       = 16 * floatSize
+	mat3Size       = 9 * floatSize
+	QuaternionSize = vec4Size
+	vec2Size       = 2 * floatSize
+	vec3Size       = 3 * floatSize
+	vec4Size       = 4 * floatSize
 	int32Size      = int(unsafe.Sizeof(int32(0)))
-	floatSize      = int(unsafe.Sizeof(matrix.Float(0.0)))
+	floatSize      = int(unsafe.Sizeof(float32(0)))
 	uint32Size     = int(unsafe.Sizeof(uint32(0)))
 )
 
 var (
 	arrStringReg = regexp.MustCompile(`\[(\d+)\]`)
-	defTypes     = map[string]shaderFieldType{
-		"float":  {uint32(floatSize), vulkan_const.FormatR32Sfloat, 1},
-		"vec2":   {uint32(floatSize) * 2, vulkan_const.FormatR32g32Sfloat, 1},
-		"vec3":   {uint32(floatSize) * 3, vulkan_const.FormatR32g32b32Sfloat, 1},
-		"vec4":   {uint32(vec4Size), vulkan_const.FormatR32g32b32a32Sfloat, 1},
-		"mat4":   {uint32(vec4Size), vulkan_const.FormatR32g32b32a32Sfloat, 4},
-		"int":    {uint32(int32Size), vulkan_const.FormatR32Sint, 1},
-		"int32":  {uint32(int32Size), vulkan_const.FormatR32Sint, 1},
-		"uint":   {uint32(uint32Size), vulkan_const.FormatR32Uint, 1},
-		"uint32": {uint32(uint32Size), vulkan_const.FormatR32Uint, 1},
-	}
 )
 
 type ShaderLayoutStructField struct {
@@ -87,14 +46,27 @@ type ShaderLayout struct {
 	InputAttachment int    // -1 if not set
 	Type            string // float, vec3, mat4, etc.
 	Name            string
-	Source          string // in, out, uniform, buffer
-	Fields          []ShaderLayoutStructField
+	Source          string                    // in, out, uniform, buffer
+	Fields          []ShaderLayoutStructField `json:",omitempty"` // legacy assets only
+	Kind            spirv.DescriptorKind      `json:",omitempty"`
+	Block           *spirv.Block              `json:",omitempty"`
+	Image           *spirv.Image              `json:",omitempty"`
+	Dimensions      []uint32                  `json:",omitempty"`
+	Locations       uint32                    `json:",omitempty"`
+	Component       uint32                    `json:",omitempty"`
+	Index           uint32                    `json:",omitempty"`
+	Patch           bool                      `json:",omitempty"`
+	Flat            bool                      `json:",omitempty"`
+	NonWritable     bool                      `json:",omitempty"`
+	NonReadable     bool                      `json:",omitempty"`
 }
 
 type ShaderLayoutGroup struct {
-	Type       string
-	WorkGroups [3]uint32
-	Layouts    []ShaderLayout
+	Type         string
+	WorkGroups   [3]uint32
+	Layouts      []ShaderLayout
+	SHA256       string       `json:",omitempty"`
+	PushConstant *spirv.Block `json:",omitempty"`
 }
 
 type shaderFieldType struct {
@@ -109,6 +81,8 @@ func fieldSize(fieldType, fieldName string) int {
 	case "mat4":
 		size = mat4Size
 	case "vec4":
+		size = vec4Size
+	case "ivec4":
 		size = vec4Size
 	case "vec3":
 		size = vec4Size // Using vec4Size for alignment
@@ -142,8 +116,90 @@ func (l *ShaderLayout) FullName() string {
 	return l.Type
 }
 
+// Binding 4 is a runtime uvec4 stream. Each visible instance has a header
+// followed, after the header table, by its column-major matrix data.
+func isJointBlock(b *spirv.Block) bool {
+	if b == nil || b.RuntimeOffset != 0 || b.RuntimeStride != jointHeaderSize ||
+		b.Type == nil || b.Type.Kind != spirv.Struct || len(b.Type.Members) != 1 {
+		return false
+	}
+	m := b.Type.Members[0]
+	outer := m.Type
+	if m.Offset == nil || *m.Offset != 0 || m.RowMajor || m.MatrixStride != 0 ||
+		outer == nil || outer.Kind != spirv.Array || !outer.Length.Runtime || uint64(outer.ArrayStride) != b.RuntimeStride {
+		return false
+	}
+	word := outer.Element
+	return word != nil && word.Kind == spirv.Vector && word.Length.Value == 4 &&
+		word.Element != nil && word.Element.Kind == spirv.Uint && word.Element.Width == 32
+}
+
+const (
+	skyProbeBinding        = 8
+	postDataBinding        = 9
+	localLightBinding      = 12
+	localAtlasBinding      = 13
+	virtualFeedbackBinding = 30
+)
+
+func (l *ShaderLayout) isLocalLightField() bool {
+	return l.isViewBuffer(localLightBinding, "localLights")
+}
+
+func (l *ShaderLayout) isLocalShadowAtlas() bool {
+	return l.Binding == localAtlasBinding && l.Set <= 0 && l.Count == 1 &&
+		l.Kind == spirv.CombinedImageSampler && l.Image != nil && l.Image.Dim == "2D" &&
+		!l.Image.Arrayed && !l.Image.Multisampled
+}
+
+func (l *ShaderLayout) isSkyField() bool {
+	return l.isViewBuffer(skyProbeBinding, "skyProbes")
+}
+
+func (l *ShaderLayout) isPostField() bool {
+	return l.isViewBuffer(postDataBinding, "postData")
+}
+
+// Optimized modules can strip both block and variable names. Identify
+// view-owned data by binding and the reflected readonly uint[] layout.
+func (l *ShaderLayout) isViewBuffer(binding int, legacyName string) bool {
+	if l.Binding != binding || l.Set > 0 || l.Source != "buffer" {
+		return false
+	}
+	if l.Kind == "" {
+		return l.Name == legacyName
+	}
+	return l.NonWritable && l.isUintStorage()
+}
+
+func (l *ShaderLayout) isVirtualFeedback() bool {
+	return l.Binding == virtualFeedbackBinding && l.Set == 0 && l.Source == "buffer" &&
+		!l.NonWritable && l.isUintStorage()
+}
+
+func (l *ShaderLayout) isUintStorage() bool {
+	b := l.Block
+	if l.Kind != spirv.StorageBuffer || l.Count != 1 || b == nil ||
+		b.RuntimeOffset != 0 || b.RuntimeStride != 4 || b.Type == nil || len(b.Type.Members) != 1 {
+		return false
+	}
+	m := b.Type.Members[0]
+	a := m.Type
+	return m.Offset != nil && *m.Offset == 0 && a != nil && a.Kind == spirv.Array && a.Length.Runtime &&
+		a.ArrayStride == 4 && a.Element != nil && a.Element.Kind == spirv.Uint && a.Element.Width == 32
+}
+
 func (l *ShaderLayout) IsBuffer() bool {
-	// Ignore the global uniform buffer for now
+	if l.Kind != "" {
+		return l.Kind == spirv.StorageBuffer && l.Set == 0 && l.Binding == jointBinding && isJointBlock(l.Block)
+	}
+	// Preserve legacy serialized field lists.
+	if l.isSkyField() || l.isPostField() || l.isLocalLightField() {
+		return false
+	}
+	if l.Type == "StorageBuffer" || l.Source == "buffer" {
+		return true
+	}
 	if l.Location < 0 || l.Type == "UniformBufferObject" {
 		return false
 	}
@@ -151,6 +207,12 @@ func (l *ShaderLayout) IsBuffer() bool {
 }
 
 func (l *ShaderLayout) Stride() int {
+	if l.Block != nil {
+		if l.Block.RuntimeStride != 0 {
+			return int(l.Block.RuntimeStride)
+		}
+		return int(l.Block.End)
+	}
 	stride := 0
 	for i := range l.Fields {
 		stride += fieldSize(l.Fields[i].Type, l.Fields[i].Name)
@@ -159,21 +221,39 @@ func (l *ShaderLayout) Stride() int {
 }
 
 func (l *ShaderLayout) Capacity() int {
-	// TODO:  We'd need to support arrays of uniform data
+	if l.Block != nil {
+		// A runtime array has no declared element limit. The draw owns its capacity.
+		if l.Block.RuntimeStride != 0 {
+			return 0
+		}
+		return 1
+	}
 	return l.Stride()
 }
 
 func (l *ShaderLayout) DescriptorType() vulkan_const.DescriptorType {
-	if l.Type == "StorageBuffer" {
+	switch l.Kind {
+	case spirv.UniformBuffer:
+		return vulkan_const.DescriptorTypeUniformBuffer
+	case spirv.StorageBuffer:
 		return vulkan_const.DescriptorTypeStorageBuffer
+	case spirv.CombinedImageSampler:
+		return vulkan_const.DescriptorTypeCombinedImageSampler
+	case spirv.InputAttachment:
+		return vulkan_const.DescriptorTypeInputAttachment
+	case spirv.Sampler:
+		return vulkan_const.DescriptorTypeSampler
+	case spirv.SampledTexture:
+		return vulkan_const.DescriptorTypeSampledImage
+	case spirv.StorageImage:
+		return vulkan_const.DescriptorTypeStorageImage
+	case spirv.UniformTexelBuffer:
+		return vulkan_const.DescriptorTypeUniformTexelBuffer
+	case spirv.StorageTexelBuffer:
+		return vulkan_const.DescriptorTypeStorageTexelBuffer
 	}
-	if l.Binding >= 0 && l.Set >= 0 {
-		switch l.Source {
-		case "uniform":
-			return vulkan_const.DescriptorTypeUniformBuffer
-		case "buffer":
-			return vulkan_const.DescriptorTypeStorageBuffer
-		}
+	if l.Type == "StorageBuffer" || l.Source == "buffer" {
+		return vulkan_const.DescriptorTypeStorageBuffer
 	}
 	switch l.Type {
 	case "subpassInput":
@@ -181,6 +261,9 @@ func (l *ShaderLayout) DescriptorType() vulkan_const.DescriptorType {
 	case "sampler2D", "samplerCube":
 		return vulkan_const.DescriptorTypeCombinedImageSampler
 	default:
+		if l.Source == "uniform" {
+			return vulkan_const.DescriptorTypeUniformBuffer
+		}
 		slog.Error("unknown descriptor type", slog.String("DescriptorType", l.Type))
 		return vulkan_const.DescriptorTypeUniformBuffer
 	}

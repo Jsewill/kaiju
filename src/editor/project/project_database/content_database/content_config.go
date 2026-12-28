@@ -1,107 +1,53 @@
 /******************************************************************************/
 /* content_config.go                                                          */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package content_database
 
 import (
 	"encoding/json"
-	"kaijuengine.com/editor/project/project_file_system"
+	"log/slog"
+	"slices"
+	"strings"
+
 	"kaijuengine.com/klib"
 	"kaijuengine.com/platform/profiler/tracing"
-	"log/slog"
-	"path/filepath"
-	"strings"
+	"kaijuengine.com/rendering/textures"
 )
 
-// ContentConfig is a composition of all possible configs, identified by their
-// matching field name. It also contains some generic developer-facing
-// properties.
-//
-// The reason that an interface is not used is so that the serialization and
-// usage of the various metadata types is simpler to work with, at the cost of
-// some extra memory usage per instance.
+// ContentConfig contains persistent metadata and the display fields derived
+// from the source path. The latter never need to be synchronized on disk.
 type ContentConfig struct {
-	// Tags is a list of strings used in the editor to group similar
-	// things together. This removes the need for the developer to manage their
-	// own folder structure and allows them to control content without
-	// physically moving things around.
-	Tags klib.Set[string] `json:",omitempty"`
+	ID   string           `json:"id"`
+	Tags klib.Set[string] `json:"tags,omitempty"`
+	Name string           `json:"-"`
+	Type string           `json:"-"`
 
-	// Name is a developer-facing friendly name for the content. This is often
-	// set to the same name as the asset that was imported. The developer can
-	// change it's name at a later time as needed though.
-	Name string
+	LinkedId       string `json:"group,omitempty"`
+	AlwaysPackage  bool   `json:"alwaysPackage,omitempty"`
+	Export         string `json:"export,omitempty"`
+	Variant        string `json:"variant,omitempty"`
+	Filter         string `json:"filter,omitempty"`
+	VirtualTexture string `json:"virtualTexture,omitempty"`
 
-	// Type is the type of asset this content is. This will always match
-	// ContentCategory.TypeName() and can not be changed by the developer.
-	Type string
+	// Embedded textures and font variants share this source's manifest entry.
+	VariantTags map[string][]string   `json:"variantTags,omitempty"`
+	Mesh        *MeshConfig           `json:"mesh,omitempty"`
+	Texture     *textures.TextureMeta `json:"texture,omitempty"`
+}
 
-	// SrcPath is the path to the file that was used to import this content. If
-	// the path is within the project folder, then a relative path will be used.
-	// If the path is outside of the project folder, an absolute path will be
-	// used. This path is not guarenteed to exist, as the developer may have
-	// moved or deleted the file.
-	SrcPath string
-
-	// SrcName is the name given to this content when it was imported by the
-	// source file. This name is not allowed to be changed, it is mainly used
-	// for re-importing content.
-	SrcName string
-
-	// LinkedId will contain a unique identifier across all content that was
-	// linked to a single file import. This field will be empty if there is no
-	// other linked content to this one. All content that is linked together
-	// will have the same LinkedId.
-	LinkedId string `json:",omitempty"`
-
-	// Documentation for each of the fields below can be read by going to the
-	// definition of the type directly. As more categories of content are added
-	// in the future, they should be added to the list below. Feel free to keep
-	// them in alphabetical order, the sorting of these fields do not matter.
-	//
-	// Using a pointer on these to reduce JSON serialization and size in memory.
-	// If the category doesn't have anything for configuration, it should be
-	// removed from this list.
-
-	Font     *FontConfig     `json:",omitempty"`
-	Material *MaterialConfig `json:",omitempty"`
-	Mesh     *MeshConfig     `json:",omitempty"`
-	Music    *MusicConfig    `json:",omitempty"`
-	Sound    *SoundConfig    `json:",omitempty"`
-	Texture  *TextureConfig  `json:",omitempty"`
+func (c ContentConfig) variantTags(key string) klib.Set[string] {
+	tags := c.VariantTags[key]
+	if len(tags) == 0 {
+		return nil
+	}
+	set := make(klib.Set[string], len(tags))
+	for _, tag := range tags {
+		set.Add(tag)
+	}
+	return set
 }
 
 // NameLower is an auxiliary function that simply returns a lowercase version
@@ -145,58 +91,24 @@ func (c *ContentConfig) RemoveTag(tag string) bool {
 	return false
 }
 
-// ToContentPath is an auxiliary function to simplify getting the matching
-// content path relative to the project file system.
-func ToContentPath(configPath string) string {
-	defer tracing.NewRegion("content_database.ToContentPath").End()
-	cfgPath := project_file_system.AsConfigPath(configPath)
-	if strings.HasPrefix(cfgPath.String(), project_file_system.ContentConfigFolder) {
-		return cfgPath.ToContentPath().String()
-	}
-	slog.Error("the supplied content config is not valid", "path", configPath)
-	return ""
+// klib.Set iterates a map. Sort tags so saving one file doesn't reshuffle
+// unrelated entries in the same versioned manifest.
+func (cfg ContentConfig) MarshalJSON() ([]byte, error) {
+	type fields ContentConfig
+	tags := cfg.Tags.ToSlice()
+	slices.Sort(tags)
+	return json.Marshal(struct {
+		fields
+		Tags []string `json:"tags,omitempty"`
+	}{fields(cfg), tags})
 }
-
-// WriteConfig is used to write a config file to the project file system. This
-// is primarily used by the cache database, but could be used for other needs
-// to extend the editor.
-func WriteConfig(path string, cfg ContentConfig, fs *project_file_system.FileSystem) error {
-	defer tracing.NewRegion("content_database.WriteConfig").End()
-	path = filepath.ToSlash(path)
-	if strings.HasPrefix(path, project_file_system.ContentFolder) {
-		path = strings.Replace(path, project_file_system.ContentFolder,
-			project_file_system.ContentConfigFolder, 1)
-	}
-	f, err := fs.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return json.NewEncoder(f).Encode(&cfg)
-}
-
-// ReadConfig is used to read a config file from the project file system. This
-// is primarily used by the cache database, but could be used for other needs
-// to extend the editor.
-func ReadConfig(path string, fs *project_file_system.FileSystem) (ContentConfig, error) {
-	defer tracing.NewRegion("content_database.ReadConfig").End()
-	cfg := ContentConfig{}
-	cfgPath := project_file_system.AsConfigPath(path).String()
-	// TODO:  This upgrade code should be removed at some point
-	// Try and upgrade the config file path, it might still be using
-	// the old configuration file path.
-	if fs.Exists(cfgPath) && !strings.HasSuffix(cfgPath, ".json") {
-		newName := cfgPath + ".json"
-		if err := fs.Rename(cfgPath, newName); err != nil {
-			return cfg, err
-		}
-		cfgPath = newName
-	}
-	f, err := fs.Open(cfgPath)
-	if err != nil {
-		return cfg, err
-	}
-	defer f.Close()
-	err = json.NewDecoder(f).Decode(&cfg)
-	return cfg, err
+func (d FolderDefaults) MarshalJSON() ([]byte, error) {
+	tags := d.Tags.ToSlice()
+	slices.Sort(tags)
+	return json.Marshal(struct {
+		Tags                []string `json:"tags,omitempty"`
+		Filter              string   `json:"filter,omitempty"`
+		VirtualizedGeometry string   `json:"virtualizedGeometry,omitempty"`
+		AlwaysPackage       bool     `json:"alwaysPackage,omitempty"`
+	}{tags, d.Filter, d.VirtualizedGeometry, d.AlwaysPackage})
 }

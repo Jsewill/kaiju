@@ -1,52 +1,26 @@
 /******************************************************************************/
 /* mesh.go                                                                    */
 /******************************************************************************/
-/*                            This file is part of                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com/                          */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package rendering
 
 import (
 	"fmt"
-	"kaijuengine.com/engine/collision"
+	"math"
+	"runtime"
+	"slices"
+
+	"kaijuengine.com/engine/geometry"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/profiler/tracing"
-	"math"
 )
 
 type MeshDrawMode = int
 type MeshCullMode = int
 type QuadPivot = int32
+type PrimitiveMesh string
 
 const (
 	MeshDrawModePoints MeshDrawMode = iota
@@ -73,15 +47,74 @@ const (
 	QuadPivotTopRight
 )
 
+const (
+	PrimitiveMeshSphere         PrimitiveMesh = "sphere_1.00_32_32"
+	PrimitiveMeshTexturableCube PrimitiveMesh = "texturable_cube"
+	PrimitiveMeshCapsule        PrimitiveMesh = "capsule_0.50_1.00_32_8"
+	PrimitiveMeshPlane          PrimitiveMesh = "plane"
+	PrimitiveMeshCylinder       PrimitiveMesh = "cylinder_1.00_0.50_32_true"
+	PrimitiveMeshCone           PrimitiveMesh = "cone_1.00_0.50_32_true"
+	PrimitiveMeshArrow          PrimitiveMesh = "arrow_0.75_0.05_0.25_0.15_32_"
+)
+
 type Mesh struct {
-	MeshId         MeshId
-	key            string
-	pendingVerts   []Vertex
-	pendingIndexes []uint32
-	bounds         collision.AABB
+	shadowSkin       *shadowSkinBounds
+	rayData          *rayMeshData
+	sky              *skySurface
+	MeshId           MeshId
+	key              string
+	pendingVerts     []Vertex
+	pendingIndexes   []uint32
+	bounds           geometry.AABB
+	virtual          *virtualMesh
+	dynamic          bool
+	packShadow       bool
+	trackDeformation bool
+	geometryRevision uint32
+	topologyRevision uint32
+	deformPositions  []matrix.Vec3
+	cleanup          runtime.Cleanup
+}
+
+// Creation can replace both buffers in place, even with the same vertex
+// count. No previously submitted pose describes this topology.
+func (m *Mesh) resetVertexHistory(verts []Vertex) {
+	m.shadowSkin = nil
+	if !m.dynamic {
+		m.shadowSkin = newShadowSkinBounds(verts)
+	}
+	m.topologyRevision++
+	m.trackDeformation = false
+	m.deformPositions = nil
+}
+
+// The render thread calls this only after a successful vertex update. Keep
+// one mesh-local copy for all views until the next upload. The simulation
+// can already be reusing pendingVerts when motion draws are recorded.
+func (m *Mesh) captureVertexUpdate(verts []Vertex) {
+	// Deformed or replaced vertices no longer match the bind-pose envelope.
+	m.shadowSkin = nil
+	m.geometryRevision++
+	if m.sky != nil {
+		m.sky.captureSurfacePose(verts)
+	}
+	if !m.trackDeformation {
+		return
+	}
+	if len(m.deformPositions) != len(verts) {
+		m.deformPositions = make([]matrix.Vec3, len(verts))
+	}
+	for i := range verts {
+		m.deformPositions[i] = verts[i].Position
+	}
 }
 
 func NewMesh(key string, verts []Vertex, indexes []uint32) *Mesh {
+	m := newMesh(key, verts, indexes)
+	m.setVisibilityGeometry(verts, indexes)
+	return m
+}
+func newMesh(key string, verts []Vertex, indexes []uint32) *Mesh {
 	defer tracing.NewRegion("rendering.NewMesh").End()
 	m := &Mesh{
 		key:            key,
@@ -94,8 +127,16 @@ func NewMesh(key string, verts []Vertex, indexes []uint32) *Mesh {
 			low = matrix.Vec3Min(low, verts[i].Position)
 			high = matrix.Vec3Max(high, verts[i].Position)
 		}
-		m.bounds = collision.AABBFromMinMax(low, high)
+		m.bounds = geometry.AABBFromMinMax(low, high)
 	}
+	return m
+}
+
+func NewDynamicMesh(key string, verts []Vertex, indexes []uint32) *Mesh {
+	// Own the upload buffer so dynamic updates can reuse it without mutating
+	// the caller's staging data or racing the next simulation frame.
+	m := newMesh(key, slices.Clone(verts), indexes)
+	m.dynamic = true
 	return m
 }
 
@@ -104,17 +145,139 @@ func (m *Mesh) SetKey(key string) {
 }
 
 func (m *Mesh) DelayedCreate(device *GPUDevice) {
+	uploads := meshUploadBatch{device: device}
+	defer uploads.close()
+	m.delayedCreate(device, &uploads)
+}
+
+func (m *Mesh) delayedCreate(device *GPUDevice, uploads *meshUploadBatch) {
 	defer tracing.NewRegion("Mesh.DelayedCreate").End()
-	if len(m.pendingVerts) > 0 {
-		device.CreateMesh(m, m.pendingVerts, m.pendingIndexes)
-		m.pendingVerts = make([]Vertex, 0)
-		m.pendingIndexes = make([]uint32, 0)
+	if len(m.pendingVerts) == 0 {
+		return
+	}
+	if m.IsReady() {
+		if m.dynamic {
+			device.UpdateDynamicMeshVertices(m, m.pendingVerts)
+		} else {
+			device.UpdateMeshVertices(m, m.pendingVerts)
+		}
+	} else {
+		if m.dynamic {
+			device.CreateDynamicMesh(m, m.pendingVerts, m.pendingIndexes)
+		} else {
+			device.createMesh(m, m.pendingVerts, m.pendingIndexes, uploads)
+		}
+	}
+	m.clearPendingVertices()
+}
+
+func (m *Mesh) clearPendingVertices() {
+	if m.dynamic {
+		m.pendingVerts = m.pendingVerts[:0]
+	} else {
+		m.pendingVerts = nil
+	}
+	m.pendingIndexes = make([]uint32, 0)
+}
+
+func (m *Mesh) Key() string           { return m.key }
+func (m *Mesh) IsReady() bool         { return m.MeshId.IsValid() }
+func (m *Mesh) Bounds() geometry.AABB { return m.bounds }
+
+func (m *Mesh) SetPendingVertices(verts []Vertex) {
+	if m.dynamic {
+		m.pendingVerts = append(m.pendingVerts[:0], verts...)
+	} else {
+		m.pendingVerts = slices.Clone(verts)
+	}
+	if len(verts) == 0 {
+		return
+	}
+	// Before the first upload there is no published GPU pose to preserve,
+	// and creation (unlike a re-upload) won't call captureVertexUpdate.
+	if m.sky != nil && !m.IsReady() {
+		m.sky.captureSurfacePose(verts)
+	}
+	low, high := verts[0].Position, verts[0].Position
+	for i := 1; i < len(verts); i++ {
+		low = matrix.Vec3Min(low, verts[i].Position)
+		high = matrix.Vec3Max(high, verts[i].Position)
+	}
+	m.bounds = geometry.AABBFromMinMax(low, high)
+}
+
+func NewMeshPrimitive(cache *MeshCache, primitive PrimitiveMesh) *Mesh {
+	switch primitive {
+	case PrimitiveMeshSphere:
+		return NewMeshSphere(cache, 1, 32, 32)
+	case PrimitiveMeshTexturableCube:
+		return NewMeshTexturableCube(cache)
+	case PrimitiveMeshCapsule:
+		return NewMeshCapsule(cache, 0.5, 1, 32, 8)
+	case PrimitiveMeshPlane:
+		return NewMeshPlane(cache)
+	case PrimitiveMeshCylinder:
+		return NewMeshCylinder(cache, 1, 0.5, 32, true)
+	case PrimitiveMeshCone:
+		return NewMeshCone(cache, 1, 0.5, 32, true)
+	case PrimitiveMeshArrow:
+		return NewMeshArrow(cache, 0.75, 0.05, 0.25, 0.15, 32)
+	default:
+		return nil
 	}
 }
 
-func (m Mesh) Key() string            { return m.key }
-func (m Mesh) IsReady() bool          { return m.MeshId.IsValid() }
-func (m Mesh) Bounds() collision.AABB { return m.bounds }
+func BuiltInMeshData(key string) ([]Vertex, []uint32, bool) {
+	switch key {
+	case "quad":
+		verts, indexes := MeshQuadData()
+		return verts, slices.Clone(indexes), true
+	case "plane":
+		verts, indexes := MeshPlaneData()
+		return verts, slices.Clone(indexes), true
+	case "cube":
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshCube(cache)
+		})
+	case string(PrimitiveMeshSphere):
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshSphere(cache, 1, 32, 32)
+		})
+	case string(PrimitiveMeshTexturableCube):
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshTexturableCube(cache)
+		})
+	case string(PrimitiveMeshCapsule):
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshCapsule(cache, 0.5, 1, 32, 8)
+		})
+	case string(PrimitiveMeshCylinder):
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshCylinder(cache, 1, 0.5, 32, true)
+		})
+	case string(PrimitiveMeshCone):
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshCone(cache, 1, 0.5, 32, true)
+		})
+	case string(PrimitiveMeshArrow):
+		return GeneratedMeshData(func(cache *MeshCache) *Mesh {
+			return NewMeshArrow(cache, 0.75, 0.05, 0.25, 0.15, 32)
+		})
+	default:
+		return nil, nil, false
+	}
+}
+
+// GeneratedMeshData evaluates a mesh factory without creating a GPU device.
+// The returned geometry is independent of the temporary cache.
+func GeneratedMeshData(create func(*MeshCache) *Mesh) ([]Vertex, []uint32, bool) {
+	cache := NewMeshCache(nil, nil)
+	mesh := create(&cache)
+	if mesh == nil {
+		return nil, nil, false
+	}
+	return slices.Clone(mesh.pendingVerts), slices.Clone(mesh.pendingIndexes), true
+}
 
 var (
 	meshQuadUvs         = [4]matrix.Vec2{{0, 1}, {0, 0}, {1, 0}, {1, 1}}
@@ -302,155 +465,56 @@ func MeshPlaneData() ([]Vertex, []uint32) {
 
 func NewMeshCube(cache *MeshCache) *Mesh {
 	defer tracing.NewRegion("rendering.NewMeshCube").End()
-	const key = "cube"
-	if mesh, ok := cache.FindMesh(key); ok {
-		return mesh
-	} else {
-		verts := make([]Vertex, 8)
-		verts[0].Position = matrix.Vec3{-0.5, -0.5, 0.5} // 0 - lbf
-		verts[0].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[0].UV0 = matrix.Vec2{0.0, 1.0}
-		verts[0].Color = matrix.ColorWhite()
-		verts[1].Position = matrix.Vec3{-0.5, 0.5, 0.5} // 1 - ltf
-		verts[1].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[1].UV0 = matrix.Vec2{0.0, 0.0}
-		verts[1].Color = matrix.ColorWhite()
-		verts[2].Position = matrix.Vec3{0.5, 0.5, 0.5} // 2 - rtf
-		verts[2].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[2].UV0 = matrix.Vec2{1.0, 0.0}
-		verts[2].Color = matrix.ColorWhite()
-		verts[3].Position = matrix.Vec3{0.5, -0.5, 0.5} // 3 - rbf
-		verts[3].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[3].UV0 = matrix.Vec2{1.0, 1.0}
-		verts[3].Color = matrix.ColorWhite()
-		verts[4].Position = matrix.Vec3{-0.5, -0.5, -0.5} // 4 - lbb
-		verts[4].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[4].UV0 = matrix.Vec2{1.0, 1.0}
-		verts[4].Color = matrix.ColorWhite()
-		verts[5].Position = matrix.Vec3{-0.5, 0.5, -0.5} // 5 - ltb
-		verts[5].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[5].UV0 = matrix.Vec2{1.0, 0.0}
-		verts[5].Color = matrix.ColorWhite()
-		verts[6].Position = matrix.Vec3{0.5, 0.5, -0.5} // 6 - rtb
-		verts[6].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[6].UV0 = matrix.Vec2{0.0, 0.0}
-		verts[6].Color = matrix.ColorWhite()
-		verts[7].Position = matrix.Vec3{0.5, -0.5, -0.5} // 7 - rbb
-		verts[7].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[7].UV0 = matrix.Vec2{0.0, 1.0}
-		verts[7].Color = matrix.ColorWhite()
-		indexes := []uint32{
-			5, 2, 6, 2, 0, 3,
-			1, 4, 0, 7, 0, 4,
-			6, 3, 7, 5, 7, 4,
-			5, 1, 2, 2, 1, 0,
-			1, 5, 4, 7, 3, 0,
-			6, 2, 3, 5, 6, 7,
-		}
-		return cache.Mesh(key, verts, indexes)
-	}
+	return newSolidCube(cache, "cube", false)
 }
 
 func NewMeshTexturableCube(cache *MeshCache) *Mesh {
 	defer tracing.NewRegion("rendering.NewMeshTexturableCube").End()
-	const key = "texturable_cube"
+	return newSolidCube(cache, string(PrimitiveMeshTexturableCube), true)
+}
+
+func newSolidCube(cache *MeshCache, key string, perFaceUV bool) *Mesh {
 	if mesh, ok := cache.FindMesh(key); ok {
 		return mesh
-	} else {
-		verts := make([]Vertex, 36)
-		for i := 0; i < 36; i++ {
-			verts[i].Color = matrix.ColorWhite()
-			if i%4 == 0 {
-				verts[i+0].UV0 = matrix.Vec2{0.0, 1.0}
-				verts[i+1].UV0 = matrix.Vec2{0.0, 0.0}
-				verts[i+2].UV0 = matrix.Vec2{1.0, 0.0}
-				verts[i+3].UV0 = matrix.Vec2{1.0, 1.0}
-			}
-		}
-		for i := 0; i < 4; i++ {
-			verts[i].Normal = matrix.Vec3Forward()
-		}
-		for i := 4; i < 8; i++ {
-			verts[i].Normal = matrix.Vec3Left()
-		}
-		for i := 8; i < 12; i++ {
-			verts[i].Normal = matrix.Vec3Backward()
-		}
-		for i := 12; i < 16; i++ {
-			verts[i].Normal = matrix.Vec3Right()
-		}
-		for i := 16; i < 20; i++ {
-			verts[i].Normal = matrix.Vec3Up()
-		}
-		for i := 20; i < 24; i++ {
-			verts[i].Normal = matrix.Vec3Down()
-		}
-
-		offset := 0
-		verts[offset].Position = matrix.Vec3{-0.5, -0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, 0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, 0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, -0.5, 0.5}
-		offset++
-
-		verts[offset].Position = matrix.Vec3{-0.5, -0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, 0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, 0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, -0.5, 0.5}
-		offset++
-
-		verts[offset].Position = matrix.Vec3{0.5, -0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, 0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, 0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, -0.5, -0.5}
-		offset++
-
-		verts[offset].Position = matrix.Vec3{0.5, -0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, 0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, 0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, -0.5, -0.5}
-		offset++
-
-		verts[offset].Position = matrix.Vec3{-0.5, 0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, 0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, 0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, 0.5, 0.5}
-		offset++
-
-		verts[offset].Position = matrix.Vec3{-0.5, -0.5, -0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{-0.5, -0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, -0.5, 0.5}
-		offset++
-		verts[offset].Position = matrix.Vec3{0.5, -0.5, -0.5}
-		offset++
-
-		indexes := []uint32{
-			0, 2, 1, 0, 3, 2,
-			4, 6, 5, 4, 7, 6,
-			8, 10, 9, 8, 11, 10,
-			12, 14, 13, 12, 15, 14,
-			16, 18, 17, 16, 19, 18,
-			20, 22, 21, 20, 23, 22,
-		}
-		return cache.Mesh(key, verts, indexes)
 	}
+	// Split each corner across its three faces so the normals stay flat.
+	corners := meshCube(matrix.ColorWhite())
+	faces := [...]struct {
+		corners [4]int
+		normal  matrix.Vec3
+	}{
+		{[4]int{0, 1, 2, 3}, matrix.Vec3Backward()},
+		{[4]int{4, 5, 1, 0}, matrix.Vec3Left()},
+		{[4]int{7, 6, 5, 4}, matrix.Vec3Forward()},
+		{[4]int{3, 2, 6, 7}, matrix.Vec3Right()},
+		{[4]int{1, 5, 6, 2}, matrix.Vec3Up()},
+		{[4]int{4, 0, 3, 7}, matrix.Vec3Down()},
+	}
+	uv := [...]matrix.Vec2{{0, 1}, {0, 0}, {1, 0}, {1, 1}}
+	verts := make([]Vertex, 0, len(faces)*4)
+	indexes := make([]uint32, 0, len(faces)*6)
+	for _, face := range faces {
+		base := uint32(len(verts))
+		for i, c := range face.corners {
+			v := corners[c]
+			v.Normal = face.normal
+			if perFaceUV {
+				v.UV0 = uv[i]
+			} else if v.Position.Z() < 0 {
+				// Preserve the original cube's mirrored rear UVs.
+				v.UV0[0] = 1 - v.UV0[0]
+			}
+			verts = append(verts, v)
+		}
+		if !perFaceUV && face.normal.Y() != 0 {
+			// The mirrored UVs on the top and bottom interpolate across
+			// the opposite diagonal in the original cube.
+			indexes = append(indexes, base+1, base+3, base+2, base+1, base, base+3)
+		} else {
+			indexes = append(indexes, base, base+2, base+1, base, base+3, base+2)
+		}
+	}
+	return cache.Mesh(key, verts, indexes)
 }
 
 func NewMeshSkyboxCube(cache *MeshCache) *Mesh {
@@ -729,126 +793,75 @@ func NewMeshWireCube(cache *MeshCache, key string, vertColor matrix.Color) *Mesh
 // segments controls the number of subdivisions around the circumference, rings controls the number of rings per hemisphere.
 func NewMeshCapsule(cache *MeshCache, radius, height float32, segments, rings int) *Mesh {
 	defer tracing.NewRegion("rendering.NewMeshCapsule").End()
+	if segments < 3 {
+		segments = 3
+	}
+	if rings < 1 {
+		rings = 1
+	}
 	key := fmt.Sprintf("capsule_%.2f_%.2f_%d_%d", radius, height, segments, rings)
 	if mesh, ok := cache.FindMesh(key); ok {
 		return mesh
 	}
-	// Calculate total vertices and indices
-	// Top hemisphere: (rings+1) * (segments+1) vertices (including poles)
-	// Bottom hemisphere: same as top
-	// Cylinder: segments * 2 vertices (two rings for top and bottom)
-	totalVerts := 2*(rings+1)*(segments+1) + segments*2
-	// Indices: 6 per quad for cylinder, 3 per triangle for hemispheres
-	totalIndices := 6*segments*(rings*2+1) + 6*segments*rings
-	verts := make([]Vertex, totalVerts)
-	indices := make([]uint32, totalIndices)
-	// Vertex index tracker
+
+	rowCount := rings*2 + 2
+	verts := make([]Vertex, rowCount*(segments+1))
+	indices := make([]uint32, (rowCount-1)*segments*6)
+
 	vIndex := 0
-	// Index array index tracker
+	topCenter := height / 2
+	bottomCenter := -height / 2
+	for row := 0; row < rowCount; row++ {
+		var y, ringRadius, normalRadius, normalY float32
+		if row <= rings {
+			theta := float32(row) * math.Pi / (2.0 * float32(rings))
+			normalRadius = matrix.Sin(theta)
+			normalY = matrix.Cos(theta)
+			y = topCenter + radius*normalY
+			ringRadius = radius * normalRadius
+		} else if row == rings+1 {
+			normalRadius = 1
+			normalY = 0
+			y = bottomCenter
+			ringRadius = radius
+		} else {
+			hemisphereRow := row - (rings + 1)
+			theta := math.Pi/2 + float32(hemisphereRow)*math.Pi/(2.0*float32(rings))
+			normalRadius = matrix.Sin(theta)
+			normalY = matrix.Cos(theta)
+			y = bottomCenter + radius*normalY
+			ringRadius = radius * normalRadius
+		}
+
+		for j := 0; j <= segments; j++ {
+			phi := float32(j) * 2.0 * math.Pi / float32(segments)
+			sinPhi := matrix.Sin(phi)
+			cosPhi := matrix.Cos(phi)
+			verts[vIndex].Position = matrix.NewVec3(
+				ringRadius*cosPhi,
+				y,
+				ringRadius*sinPhi,
+			)
+			normal := matrix.NewVec3(cosPhi*normalRadius, normalY, sinPhi*normalRadius)
+			verts[vIndex].Normal = normal.Normal()
+			verts[vIndex].UV0 = matrix.NewVec2(
+				float32(j)/float32(segments),
+				float32(row)/float32(rowCount-1),
+			)
+			verts[vIndex].Color = matrix.ColorWhite()
+			vIndex++
+		}
+	}
+
 	iIndex := 0
-	// Generate top hemisphere (y=height/2 to y=0)
-	for i := 0; i <= rings; i++ {
-		theta := float32(i) * math.Pi / (2.0 * float32(rings)) // 0 to pi/2
-		sinTheta := matrix.Sin(theta)
-		cosTheta := matrix.Cos(theta)
-		y := height/2 + radius*cosTheta
-		rad := radius * sinTheta
-		for j := 0; j <= segments; j++ {
-			phi := float32(j) * 2.0 * math.Pi / float32(segments)
-			sinPhi := matrix.Sin(phi)
-			cosPhi := matrix.Cos(phi)
-			// Position
-			verts[vIndex].Position = matrix.Vec3{
-				rad * cosPhi,
-				y,
-				rad * sinPhi,
-			}
-			// Normal (normalized direction from center of top hemisphere)
-			normal := matrix.Vec3{cosPhi * sinTheta, cosTheta, sinPhi * sinTheta}
-			verts[vIndex].Normal = normal.Normal()
-			// UV
-			verts[vIndex].UV0 = matrix.Vec2{float32(j) / float32(segments), float32(i) / float32(rings*2)}
-			verts[vIndex].Color = matrix.ColorWhite()
-			vIndex++
-			// Indices for top hemisphere (except last ring)
-			if i < rings && j < segments {
-				v00 := uint32(i*(segments+1) + j)
-				v10 := uint32(i*(segments+1) + j + 1)
-				v01 := uint32((i+1)*(segments+1) + j)
-				v11 := uint32((i+1)*(segments+1) + j + 1)
-				// Two triangles per quad
-				indices[iIndex] = v00
-				indices[iIndex+1] = v10
-				indices[iIndex+2] = v01
-				indices[iIndex+3] = v01
-				indices[iIndex+4] = v10
-				indices[iIndex+5] = v11
-				iIndex += 6
-			}
-		}
-	}
-	// Generate bottom hemisphere (y=0 to y=-height/2)
-	bottomStart := vIndex
-	for i := 0; i <= rings; i++ {
-		theta := math.Pi/2 + float32(i)*math.Pi/(2.0*float32(rings)) // pi/2 to pi
-		sinTheta := matrix.Sin(theta)
-		cosTheta := matrix.Cos(theta)
-		y := -height/2 + radius*cosTheta
-		rad := radius * sinTheta
-		for j := 0; j <= segments; j++ {
-			phi := float32(j) * 2.0 * math.Pi / float32(segments)
-			sinPhi := matrix.Sin(phi)
-			cosPhi := matrix.Cos(phi)
-			verts[vIndex].Position = matrix.Vec3{
-				rad * cosPhi,
-				y,
-				rad * sinPhi,
-			}
-			normal := matrix.Vec3{cosPhi * sinTheta, cosTheta, sinPhi * sinTheta}
-			verts[vIndex].Normal = normal.Normal()
-			verts[vIndex].UV0 = matrix.Vec2{float32(j) / float32(segments), 0.5 + float32(i)/float32(rings*2)}
-			verts[vIndex].Color = matrix.ColorWhite()
-			vIndex++
-			if i < rings && j < segments {
-				v00 := uint32(bottomStart + i*(segments+1) + j)
-				v10 := uint32(bottomStart + i*(segments+1) + j + 1)
-				v01 := uint32(bottomStart + (i+1)*(segments+1) + j)
-				v11 := uint32(bottomStart + (i+1)*(segments+1) + j + 1)
-				indices[iIndex] = v00
-				indices[iIndex+1] = v10
-				indices[iIndex+2] = v01
-				indices[iIndex+3] = v01
-				indices[iIndex+4] = v10
-				indices[iIndex+5] = v11
-				iIndex += 6
-			}
-		}
-	}
-	// Generate cylinder (connects top hemisphere at y=0 to bottom hemisphere at y=0)
-	cylinderStart := vIndex
-	for j := 0; j < segments; j++ {
-		phi := float32(j) * 2.0 * math.Pi / float32(segments)
-		sinPhi := matrix.Sin(phi)
-		cosPhi := matrix.Cos(phi)
-		// Top ring (y=height/2)
-		verts[vIndex].Position = matrix.Vec3{radius * cosPhi, height / 2, radius * sinPhi}
-		verts[vIndex].Normal = matrix.Vec3{cosPhi, 0, sinPhi}
-		verts[vIndex].UV0 = matrix.Vec2{float32(j) / float32(segments), 0}
-		verts[vIndex].Color = matrix.ColorWhite()
-		vIndex++
-		// Bottom ring (y=-height/2)
-		verts[vIndex].Position = matrix.Vec3{radius * cosPhi, -height / 2, radius * sinPhi}
-		verts[vIndex].Normal = matrix.Vec3{cosPhi, 0, sinPhi}
-		verts[vIndex].UV0 = matrix.Vec2{float32(j) / float32(segments), 1}
-		verts[vIndex].Color = matrix.ColorWhite()
-		vIndex++
-		// Cylinder indices
-		if j < segments-1 {
-			v00 := uint32(cylinderStart + j*2)         // Top ring vertex
-			v10 := uint32(cylinderStart + (j+1)*2)     // Next top ring vertex
-			v01 := uint32(cylinderStart + j*2 + 1)     // Bottom ring vertex
-			v11 := uint32(cylinderStart + (j+1)*2 + 1) // Next bottom ring vertex
-			// Two triangles per quad (counter-clockwise when viewed from outside)
+	for row := 0; row < rowCount-1; row++ {
+		rowStart := row * (segments + 1)
+		nextRowStart := (row + 1) * (segments + 1)
+		for j := 0; j < segments; j++ {
+			v00 := uint32(rowStart + j)
+			v10 := uint32(rowStart + j + 1)
+			v01 := uint32(nextRowStart + j)
+			v11 := uint32(nextRowStart + j + 1)
 			indices[iIndex] = v00
 			indices[iIndex+1] = v10
 			indices[iIndex+2] = v01
@@ -858,70 +871,6 @@ func NewMeshCapsule(cache *MeshCache, radius, height float32, segments, rings in
 			iIndex += 6
 		}
 	}
-	// Connect last segment to first for cylinder
-	v00 := uint32(cylinderStart + (segments-1)*2)
-	v10 := uint32(cylinderStart)
-	v01 := uint32(cylinderStart + (segments-1)*2 + 1)
-	v11 := uint32(cylinderStart + 1)
-	indices[iIndex] = v00
-	indices[iIndex+1] = v10
-	indices[iIndex+2] = v01
-	indices[iIndex+3] = v01
-	indices[iIndex+4] = v10
-	indices[iIndex+5] = v11
-	iIndex += 6
-	// Connect hemispheres to cylinder
-	// Top hemisphere last ring to cylinder top ring
-	for j := 0; j < segments; j++ {
-		v00 := uint32((rings-1)*(segments+1) + j) // Last ring of top hemisphere
-		v01 := uint32(cylinderStart + j*2)        // Top cylinder ring
-		v10 := uint32((rings-1)*(segments+1) + j + 1)
-		v11 := uint32(cylinderStart + (j+1)*2)
-		indices[iIndex] = v00
-		indices[iIndex+1] = v01
-		indices[iIndex+2] = v10
-		indices[iIndex+3] = v10
-		indices[iIndex+4] = v01
-		indices[iIndex+5] = v11
-		iIndex += 6
-	}
-	// Connect last segment to first
-	v00 = uint32((rings-1)*(segments+1) + segments)
-	v01 = uint32(cylinderStart + (segments-1)*2)
-	v10 = uint32((rings - 1) * (segments + 1))
-	v11 = uint32(cylinderStart)
-	indices[iIndex] = v00
-	indices[iIndex+1] = v01
-	indices[iIndex+2] = v10
-	indices[iIndex+3] = v10
-	indices[iIndex+4] = v01
-	indices[iIndex+5] = v11
-	iIndex += 6
-	// Bottom hemisphere first ring to cylinder bottom ring
-	for j := 0; j < segments; j++ {
-		v00 := uint32(bottomStart + j)         // First ring of bottom hemisphere
-		v01 := uint32(cylinderStart + j*2 + 1) // Bottom cylinder ring
-		v10 := uint32(bottomStart + j + 1)
-		v11 := uint32(cylinderStart + (j+1)*2 + 1)
-		indices[iIndex] = v00
-		indices[iIndex+1] = v01
-		indices[iIndex+2] = v10
-		indices[iIndex+3] = v10
-		indices[iIndex+4] = v01
-		indices[iIndex+5] = v11
-		iIndex += 6
-	}
-	// Connect last segment to first
-	v00 = uint32(bottomStart + segments)
-	v01 = uint32(cylinderStart + (segments-1)*2 + 1)
-	v10 = uint32(bottomStart)
-	v11 = uint32(cylinderStart + 1)
-	indices[iIndex] = v00
-	indices[iIndex+1] = v01
-	indices[iIndex+2] = v10
-	indices[iIndex+3] = v10
-	indices[iIndex+4] = v01
-	indices[iIndex+5] = v11
 	return cache.Mesh(key, verts, indices)
 }
 
@@ -950,17 +899,17 @@ func NewMeshSphere(cache *MeshCache, radius float32, latitudeBands, longitudeBan
 			x := radius * sinTheta * cosPhi
 			y := radius * cosTheta
 			z := radius * sinTheta * sinPhi
-			verts[vIdx].Position = matrix.Vec3{x, y, z}
+			verts[vIdx].Position = matrix.NewVec3(x, y, z)
 			if radius != 0 {
 				invR := 1.0 / radius
-				verts[vIdx].Normal = matrix.Vec3{x * invR, y * invR, z * invR}
+				verts[vIdx].Normal = matrix.NewVec3(x*invR, y*invR, z*invR)
 			} else {
 				verts[vIdx].Normal = matrix.Vec3{0, 0, 0}
 			}
-			verts[vIdx].UV0 = matrix.Vec2{
-				float32(lon) / float32(longitudeBands),
-				float32(lat) / float32(latitudeBands),
-			}
+			verts[vIdx].UV0 = matrix.NewVec2(
+				float32(lon)/float32(longitudeBands),
+				float32(lat)/float32(latitudeBands),
+			)
 			verts[vIdx].Color = matrix.ColorWhite()
 			vIdx++
 		}
@@ -973,11 +922,11 @@ func NewMeshSphere(cache *MeshCache, radius float32, latitudeBands, longitudeBan
 			first := uint32(lat*(longitudeBands+1) + lon)
 			second := first + uint32(longitudeBands+1)
 			indices[iIdx] = first
-			indices[iIdx+1] = second
-			indices[iIdx+2] = first + 1
+			indices[iIdx+1] = first + 1
+			indices[iIdx+2] = second
 			indices[iIdx+3] = second
-			indices[iIdx+4] = second + 1
-			indices[iIdx+5] = first + 1
+			indices[iIdx+4] = first + 1
+			indices[iIdx+5] = second + 1
 			iIdx += 6
 		}
 	}
@@ -1008,11 +957,11 @@ func NewMeshWireSphere(cache *MeshCache, radius float32, latitudeBands, longitud
 			phi := float32(lon) * 2.0 * math.Pi / float32(longitudeBands)
 			sinPhi := matrix.Sin(phi)
 			cosPhi := matrix.Cos(phi)
-			verts[vIdx].Position = matrix.Vec3{
-				radius * cosPhi * sinTheta,
-				radius * cosTheta,
-				radius * sinPhi * sinTheta,
-			}
+			verts[vIdx].Position = matrix.NewVec3(
+				radius*cosPhi*sinTheta,
+				radius*cosTheta,
+				radius*sinPhi*sinTheta,
+			)
 			verts[vIdx].Normal = matrix.Vec3{0.0, 0.0, 1.0}
 			verts[vIdx].UV0 = matrix.Vec2{0.0, 0.0}
 			verts[vIdx].Color = matrix.ColorWhite()
@@ -1061,11 +1010,11 @@ func NewMeshWireCylinder(cache *MeshCache, radius, height float32, segments, hei
 			phi := float32(s) * 2.0 * math.Pi / float32(segments)
 			cosPhi := matrix.Cos(phi)
 			sinPhi := matrix.Sin(phi)
-			verts[vIdx].Position = matrix.Vec3{
-				radius * cosPhi,
+			verts[vIdx].Position = matrix.NewVec3(
+				radius*cosPhi,
 				y,
-				radius * sinPhi,
-			}
+				radius*sinPhi,
+			)
 			verts[vIdx].Normal = matrix.Vec3{0.0, 0.0, 1.0} // not used for wireframe
 			verts[vIdx].UV0 = matrix.Vec2{0.0, 0.0}
 			verts[vIdx].Color = matrix.ColorWhite()
@@ -1106,7 +1055,7 @@ func NewMeshWireCone(cache *MeshCache, radius, height float32, segments, heightS
 	numRings := heightSegments + 1
 	numVerts := 1 + numRings*segments
 	verts := make([]Vertex, numVerts)
-	verts[0].Position = matrix.Vec3{0.0, height / 2.0, 0.0}
+	verts[0].Position = matrix.NewVec3(0.0, height/2.0, 0.0)
 	verts[0].Normal = matrix.Vec3{0.0, 0.0, 1.0}
 	verts[0].UV0 = matrix.Vec2{0.0, 0.0}
 	verts[0].Color = matrix.ColorWhite()
@@ -1122,11 +1071,11 @@ func NewMeshWireCone(cache *MeshCache, radius, height float32, segments, heightS
 			cosPhi := matrix.Cos(phi)
 			sinPhi := matrix.Sin(phi)
 
-			verts[vIdx].Position = matrix.Vec3{
-				currentRadius * cosPhi,
+			verts[vIdx].Position = matrix.NewVec3(
+				currentRadius*cosPhi,
 				y,
-				currentRadius * sinPhi,
-			}
+				currentRadius*sinPhi,
+			)
 			verts[vIdx].Normal = matrix.Vec3{0.0, 0.0, 1.0}
 			verts[vIdx].UV0 = matrix.Vec2{0.0, 0.0}
 			verts[vIdx].Color = matrix.ColorWhite()
@@ -1182,16 +1131,16 @@ func NewMeshCircleWire(cache *MeshCache, radius float32, segments int) *Mesh {
 		phi := float32(i) * 2.0 * math.Pi / float32(segments)
 		cosPhi := matrix.Cos(phi)
 		sinPhi := matrix.Sin(phi)
-		verts[i].Position = matrix.Vec3{
-			radius * cosPhi,
+		verts[i].Position = matrix.NewVec3(
+			radius*cosPhi,
 			0.0,
-			radius * sinPhi,
-		}
-		verts[i].Normal = matrix.Vec3{0.0, 0.0, 1.0}
-		verts[i].UV0 = matrix.Vec2{
-			0.5 + 0.5*cosPhi,
-			0.5 + 0.5*sinPhi,
-		}
+			radius*sinPhi,
+		)
+		verts[i].Normal = matrix.NewVec3(0.0, 0.0, 1.0)
+		verts[i].UV0 = matrix.NewVec2(
+			0.5+0.5*cosPhi,
+			0.5+0.5*sinPhi,
+		)
 		verts[i].Color = matrix.ColorWhite()
 	}
 	// Line‑loop indices: each vertex connects to the next, wrapping at the end.
@@ -1216,7 +1165,7 @@ func NewMeshCylinder(cache *MeshCache, height, radius float32, segments int, cap
 	}
 	verts, indices := meshCylinder(height, radius, segments, capped)
 	for i := range verts {
-		verts[i].Position[matrix.Vy] += height * 0.5
+		verts[i].Position[matrix.Vy] += matrix.Float(height) * 0.5
 	}
 	return cache.Mesh(key, verts, indices)
 }
@@ -1234,24 +1183,29 @@ func NewMeshCone(cache *MeshCache, height, baseRadius float32, segments int, cap
 	return cache.Mesh(key, verts, indices)
 }
 
-func NewMeshArrow(cache *MeshCache, shaftLength, shaftRadius, tipHeight, tipRadius float32, segments int) *Mesh {
+func NewMeshArrowWithTransform(cache *MeshCache, shaftLength, shaftRadius, tipHeight, tipRadius float32, segments int, transform matrix.Mat4, uid string) *Mesh {
 	defer tracing.NewRegion("rendering.NewMeshArrow").End()
 	if segments < 3 {
 		segments = 3
 	}
-	key := fmt.Sprintf("arrow_%.2f_%.2f_%.2f_%.2f_%d", shaftLength, shaftRadius, tipHeight, tipRadius, segments)
+	key := fmt.Sprintf("arrow_%.2f_%.2f_%.2f_%.2f_%d_%s", shaftLength, shaftRadius, tipHeight, tipRadius, segments, uid)
 	if mesh, ok := cache.FindMesh(key); ok {
 		return mesh
 	}
 	shaftVerts, shaftIndices := meshCylinder(shaftLength, shaftRadius, segments, true)
 	tipVerts, tipIndices := meshCone(tipHeight, tipRadius, segments, true)
 	for i := range shaftVerts {
-		shaftVerts[i].Position[matrix.Vy] += shaftLength * 0.5
+		shaftVerts[i].Position[matrix.Vy] += matrix.Float(shaftLength) * 0.5
 	}
 	for i := range tipVerts {
-		tipVerts[i].Position[matrix.Vy] += shaftLength
+		tipVerts[i].Position[matrix.Vy] += matrix.Float(shaftLength)
 	}
 	verts := append(shaftVerts, tipVerts...)
+
+	for i := range verts {
+		verts[i].Position = matrix.Mat4MultiplyVec4(transform, verts[i].Position.AsVec4()).AsVec3()
+	}
+
 	indices := make([]uint32, 0, len(shaftIndices)+len(tipIndices))
 	indices = append(indices, shaftIndices...)
 	offset := uint32(len(shaftVerts))
@@ -1259,6 +1213,11 @@ func NewMeshArrow(cache *MeshCache, shaftLength, shaftRadius, tipHeight, tipRadi
 		indices = append(indices, tipIndices[i]+offset)
 	}
 	return cache.Mesh(key, verts, indices)
+}
+
+func NewMeshArrow(cache *MeshCache, shaftLength, shaftRadius, tipHeight, tipRadius float32, segments int) *Mesh {
+	return NewMeshArrowWithTransform(cache, shaftLength, shaftRadius,
+		tipHeight, tipRadius, segments, matrix.Mat4Identity(), "")
 }
 
 func meshCylinder(height, radius float32, segments int, capped bool) ([]Vertex, []uint32) {
@@ -1283,9 +1242,9 @@ func meshCylinder(height, radius float32, segments int, capped bool) ([]Vertex, 
 			phi := float32(j) * 2.0 * math.Pi / float32(segments)
 			cosPhi := matrix.Cos(phi)
 			sinPhi := matrix.Sin(phi)
-			verts[vIndex].Position = matrix.Vec3{radius * cosPhi, y, radius * sinPhi}
-			verts[vIndex].Normal = matrix.Vec3{cosPhi, 0.0, sinPhi} // Side normal
-			verts[vIndex].UV0 = matrix.Vec2{float32(j) / float32(segments), float32(i)}
+			verts[vIndex].Position = matrix.NewVec3(radius*cosPhi, y, radius*sinPhi)
+			verts[vIndex].Normal = matrix.NewVec3(cosPhi, 0.0, sinPhi) // Side normal
+			verts[vIndex].UV0 = matrix.NewVec2(float32(j)/float32(segments), float32(i))
 			verts[vIndex].Color = matrix.ColorWhite()
 			vIndex++
 		}
@@ -1308,14 +1267,14 @@ func meshCylinder(height, radius float32, segments int, capped bool) ([]Vertex, 
 		// For caps, we need center points or triangulate
 		// Add bottom center
 		bottomCenter := vIndex
-		verts[vIndex].Position = matrix.Vec3{0.0, -halfHeight, 0.0}
+		verts[vIndex].Position = matrix.NewVec3(0.0, -halfHeight, 0.0)
 		verts[vIndex].Normal = matrix.Vec3{0.0, -1.0, 0.0}
 		verts[vIndex].UV0 = matrix.Vec2{0.5, 0.5}
 		verts[vIndex].Color = matrix.ColorWhite()
 		vIndex++
 		// Add top center
 		topCenter := vIndex
-		verts[vIndex].Position = matrix.Vec3{0.0, halfHeight, 0.0}
+		verts[vIndex].Position = matrix.NewVec3(0.0, halfHeight, 0.0)
 		verts[vIndex].Normal = matrix.Vec3{0.0, 1.0, 0.0}
 		verts[vIndex].UV0 = matrix.Vec2{0.5, 0.5}
 		verts[vIndex].Color = matrix.ColorWhite()
@@ -1358,7 +1317,7 @@ func meshCone(height, radius float32, segments int, capped bool) ([]Vertex, []ui
 	iIndex := 0
 	// Apex
 	apex := vIndex
-	verts[vIndex].Position = matrix.Vec3{0.0, height, 0.0}
+	verts[vIndex].Position = matrix.NewVec3(0.0, height, 0.0)
 	verts[vIndex].Normal = matrix.Vec3{0.0, 1.0, 0.0} // Will compute better normals later if needed
 	verts[vIndex].UV0 = matrix.Vec2{0.5, 0.5}
 	verts[vIndex].Color = matrix.ColorWhite()
@@ -1368,13 +1327,13 @@ func meshCone(height, radius float32, segments int, capped bool) ([]Vertex, []ui
 		phi := float32(j) * 2.0 * math.Pi / float32(segments)
 		cosPhi := matrix.Cos(phi)
 		sinPhi := matrix.Sin(phi)
-		verts[vIndex].Position = matrix.Vec3{radius * cosPhi, 0.0, radius * sinPhi}
+		verts[vIndex].Position = matrix.NewVec3(radius*cosPhi, 0.0, radius*sinPhi)
 		// Normal for side: slant
 		slantLength := matrix.Sqrt(radius*radius + height*height)
 		normalXz := radius / slantLength
 		normalY := height / slantLength
-		verts[vIndex].Normal = matrix.Vec3{normalXz * cosPhi, normalY, normalXz * sinPhi}
-		verts[vIndex].UV0 = matrix.Vec2{float32(j) / float32(segments), 0.0}
+		verts[vIndex].Normal = matrix.NewVec3(normalXz*cosPhi, normalY, normalXz*sinPhi)
+		verts[vIndex].UV0 = matrix.NewVec2(float32(j)/float32(segments), 0.0)
 		verts[vIndex].Color = matrix.ColorWhite()
 		vIndex++
 	}

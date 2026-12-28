@@ -1,42 +1,16 @@
 /******************************************************************************/
 /* transform_tool.go                                                          */
 /******************************************************************************/
-/*                           This file is part of:                            */
-/*                                KAIJU ENGINE                                */
-/*                          https://kaijuengine.com                           */
-/******************************************************************************/
-/* MIT License                                                                */
-/*                                                                            */
-/* Copyright (c) 2023-present Kaiju Engine authors (AUTHORS.md).              */
-/* Copyright (c) 2015-present Brent Farris.                                   */
-/*                                                                            */
-/* May all those that this source may reach be blessed by the LORD and find   */
-/* peace and joy in life.                                                     */
-/* Everyone who drinks of this water will be thirsty again; but whoever       */
-/* drinks of the water that I will give him shall never thirst; John 4:13-14  */
-/*                                                                            */
-/* Permission is hereby granted, free of charge, to any person obtaining a    */
-/* copy of this software and associated documentation files (the "Software"), */
-/* to deal in the Software without restriction, including without limitation  */
-/* the rights to use, copy, modify, merge, publish, distribute, sublicense,   */
-/* and/or sell copies of the Software, and to permit persons to whom the      */
-/* Software is furnished to do so, subject to the following conditions:       */
-/*                                                                            */
-/* The above copyright notice and this permission notice shall be included in */
-/* all copies or substantial portions of the Software.                        */
-/*                                                                            */
-/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS    */
-/* OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF                 */
-/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.     */
-/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY       */
-/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT  */
-/* OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE      */
-/* OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                              */
+/* MIT License, Copyright (c) 2015-present Brent Farris, (John 4:13-14)       */
 /******************************************************************************/
 
 package transform_tools
 
 import (
+	"log/slog"
+	"slices"
+	"weak"
+
 	"kaijuengine.com/editor/editor_controls"
 	"kaijuengine.com/editor/editor_settings"
 	"kaijuengine.com/editor/editor_stage_manager/data_binding_renderer"
@@ -44,15 +18,12 @@ import (
 	"kaijuengine.com/engine"
 	"kaijuengine.com/engine/assets"
 	"kaijuengine.com/engine/cameras"
-	"kaijuengine.com/engine/collision"
+	"kaijuengine.com/engine/geometry"
 	"kaijuengine.com/matrix"
 	"kaijuengine.com/platform/hid"
 	"kaijuengine.com/platform/profiler/tracing"
 	"kaijuengine.com/registry/shader_data_registry"
 	"kaijuengine.com/rendering"
-	"log/slog"
-	"slices"
-	"weak"
 )
 
 type TransformTool struct {
@@ -96,6 +67,10 @@ func (t *TransformTool) Initialize(host *engine.Host, stage StageInterface, hist
 	t.wireTransform.ResetDirty()
 }
 
+func (t *TransformTool) IsActive() bool {
+	return t.state != ToolStateNone
+}
+
 func (t *TransformTool) Update() (busy bool) {
 	defer tracing.NewRegion("TransformTool.Update").End()
 	if t.state == ToolStateNone {
@@ -103,6 +78,7 @@ func (t *TransformTool) Update() (busy bool) {
 	}
 	if !t.stage.Manager().HasSelection() {
 		t.Disable()
+		return false
 	}
 	if t.transformDirty > 0 {
 		t.transformDirty--
@@ -184,7 +160,7 @@ func (t *TransformTool) createWire(nameSuffix string, host *engine.Host, from, t
 		slog.Error("failed to load transform wire material", "error", err)
 		return rendering.Drawing{}, err
 	}
-	sd := shader_data_registry.Create(material.Shader.ShaderDataName())
+	sd := shader_data_registry.Create(material.Shader.DrawInstanceDataName())
 	sd.(*shader_data_registry.ShaderDataEdTransformWire).Color = color
 	sd.Deactivate()
 	return rendering.Drawing{
@@ -192,6 +168,7 @@ func (t *TransformTool) createWire(nameSuffix string, host *engine.Host, from, t
 		Mesh:       grid,
 		ShaderData: sd,
 		Transform:  t.wireTransform,
+		Layer:      rendering.RenderLayerEditor,
 		ViewCuller: &host.Cameras.Primary,
 	}, nil
 }
@@ -199,6 +176,10 @@ func (t *TransformTool) createWire(nameSuffix string, host *engine.Host, from, t
 func (t *TransformTool) resetChange() {
 	defer tracing.NewRegion("TransformTool.resetChange").End()
 	all := t.stage.Manager().HierarchyRespectiveSelection()
+	if len(all) != len(t.resets) {
+		// The selection may already have been cleared while closing Stage.
+		return
+	}
 	for i := range t.resets {
 		switch t.state {
 		case ToolStateMove:
@@ -253,26 +234,16 @@ func (t *TransformTool) addHistory() {
 			to[i] = e.Transform.WorldScale()
 		}
 	}
-	{
-		// TODO:  Use the following when the BVH.Refit function is fixed. Just
-		// so there aren't any issues right now, I'm going to use a refit on
-		// the first selected entity as it'll go to the root and refit all.
-		// goroutine - Update all the BVHs
-		//	for _, e := range t.stage.Manager().Selection() {
-		//		e.StageData.Bvh.Refit()
-		//	}
-		man := t.stage.Manager()
-		man.RefitBVH(man.Selection()[0])
+	for _, e := range all {
+		t.stage.Manager().RefitBVH(e)
 	}
 	t.history.Add(&toolHistory{
 		stage:    t.stage,
-		entities: slices.Clone(t.stage.Manager().HierarchyRespectiveSelection()),
+		entities: slices.Clone(all),
 		from:     from,
 		to:       to,
 		state:    t.state,
 	})
-	// TODO:  Re-implement once the global stage BVH has been setup
-	// t.stage.BVHEntityUpdates(t.hierarchyRespectiveSelection()...)
 }
 
 func (t *TransformTool) commitChange() {
@@ -301,7 +272,7 @@ func (t *TransformTool) checkKeyboard(kb *hid.Keyboard) {
 	}
 }
 
-func (t *TransformTool) findPlaneHitPoint(r collision.Ray, center matrix.Vec3) matrix.Vec3 {
+func (t *TransformTool) findPlaneHitPoint(r geometry.Ray, center matrix.Vec3) matrix.Vec3 {
 	defer tracing.NewRegion("TransformTool.findPlaneHitPoint").End()
 	nml := matrix.Vec3Forward()
 	var df, db, dl, dr, du, dd matrix.Float = -1.0, -1.0, -1.0, -1.0, -1.0, -1.0
@@ -363,7 +334,7 @@ func (t *TransformTool) updateDrag(host *engine.Host) {
 		return
 	}
 	m := &host.Window.Mouse
-	mp := m.Position()
+	mp := t.stage.ViewportMousePosition(m)
 	var delta, point matrix.Vec3
 	switch t.stage.Camera().Mode() {
 	case editor_controls.EditorCameraMode3d:
@@ -403,8 +374,9 @@ func (t *TransformTool) updateDrag(host *engine.Host) {
 			t.firstHitUpdate = false
 		}
 		oc := host.PrimaryCamera().(*cameras.StandardCamera)
-		cw := oc.Width() / float32(host.Window.Width())
-		ch := oc.Height() / float32(host.Window.Height())
+		viewportSize := t.stage.ViewportSize()
+		cw := matrix.Float(oc.Width()) / viewportSize.X()
+		ch := matrix.Float(oc.Height()) / viewportSize.Y()
 		delta = t.lastHit.Subtract(point).Multiply(matrix.NewVec3(-cw, -ch, 0))
 		switch t.state {
 		case ToolStateMove:
@@ -434,7 +406,7 @@ func (t *TransformTool) updateDrag(host *engine.Host) {
 		t.lastHit = point.Add(delta)
 	}
 	if !t.lastHit.Equals(point) {
-		t.transform(delta, host.Window.Keyboard.HasCtrl())
+		t.transform(delta, host.Window.Keyboard.HasCtrlOrMeta())
 		t.lastHit = point
 		for _, e := range sel {
 			for _, db := range e.DataBindings() {
@@ -444,7 +416,7 @@ func (t *TransformTool) updateDrag(host *engine.Host) {
 	}
 }
 
-func (t *TransformTool) translate(idx int, delta matrix.Vec3, snap bool, snapScale float32) matrix.Vec3 {
+func (t *TransformTool) translate(idx int, delta matrix.Vec3, snap bool, snapScale matrix.Float) matrix.Vec3 {
 	defer tracing.NewRegion("TransformTool.translate").End()
 	p := t.unsnapped[idx].Add(delta)
 	t.unsnapped[idx] = p
@@ -463,10 +435,10 @@ func (t *TransformTool) translate(idx int, delta matrix.Vec3, snap bool, snapSca
 	return p
 }
 
-func (t *TransformTool) rotate(idx int, delta matrix.Vec3, snap bool, snapScale float32) matrix.Vec3 {
+func (t *TransformTool) rotate(idx int, delta matrix.Vec3, snap bool, snapScale matrix.Float) matrix.Vec3 {
 	defer tracing.NewRegion("TransformTool.rotate").End()
 	var axis matrix.Vec3
-	var angle float32
+	var angle matrix.Float
 	camera := t.stage.WorkspaceHost().PrimaryCamera()
 	forward := camera.Forward()
 	switch t.axis {
@@ -518,7 +490,7 @@ func (t *TransformTool) rotate(idx int, delta matrix.Vec3, snap bool, snapScale 
 	return newEuler
 }
 
-func (t *TransformTool) scale(idx int, delta matrix.Vec3, snap bool, snapScale float32) matrix.Vec3 {
+func (t *TransformTool) scale(idx int, delta matrix.Vec3, snap bool, snapScale matrix.Float) matrix.Vec3 {
 	defer tracing.NewRegion("TransformTool.scale").End()
 	scale := matrix.Vec3Zero()
 	target := delta.LargestAxisDelta()
@@ -553,15 +525,15 @@ func (t *TransformTool) scale(idx int, delta matrix.Vec3, snap bool, snapScale f
 
 func (t *TransformTool) transform(delta matrix.Vec3, snap bool) {
 	defer tracing.NewRegion("TransformTool.transform").End()
-	snapScale := float32(1)
+	snapScale := matrix.Float(1)
 	if snap {
 		switch t.state {
 		case ToolStateMove:
-			snapScale = t.snapSettings.TranslateIncrement
+			snapScale = matrix.Float(t.snapSettings.TranslateIncrement)
 		case ToolStateRotate:
-			snapScale = t.snapSettings.RotateIncrement
+			snapScale = matrix.Float(t.snapSettings.RotateIncrement)
 		case ToolStateScale:
-			snapScale = t.snapSettings.ScaleIncrement
+			snapScale = matrix.Float(t.snapSettings.ScaleIncrement)
 		}
 		snap = !matrix.Approx(snapScale, 0)
 	}

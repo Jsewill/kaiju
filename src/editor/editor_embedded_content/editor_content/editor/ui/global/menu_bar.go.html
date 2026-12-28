@@ -1,120 +1,145 @@
 <!DOCTYPE html>
-<html>
+<html data-kaiju-trim-indent>
 	<head>
+		<link rel="stylesheet" href="kaiju:theme" />
+		<link rel="stylesheet" href="editor/ui/base.css" />
 		<style>
+			body { z-index: 90; }
 			.bar {
-				width: 100%;
-				height: var(--ed-menu-bar-height);
-				background-color: #121212;
-				color: #AAA;
-				z-index: 90;
+				display: flex; align-items: center; position: relative;
+				width: 100%; height: var(--ed-menu-bar-height); padding: 0 12px;
+				background-color: var(--base); border-bottom: 1px solid var(--line);
 			}
-			.logo {
-				width: var(--ed-menu-bar-height);
-				height: var(--ed-menu-bar-height);
-				margin-right: 10px;
-				background-color: #AAA;
-			}
+			.logo { width: 18px; height: 18px; margin-right: 10px; background-color: var(--text); }
 			.logo:hover { background-color: white; }
-			.menuEntry {
-				margin-right: 10px;
-				padding: 0 5px;
-			}
+			.menuEntry { margin-right: 6px; padding: 0 4px; color: var(--text); }
 			.bar span {
-				top: 6px;
-				height: 18px;
-				text-align: center;
+				position: relative; display: flex; align-items: center; justify-content: center;
+				height: 100%; white-space: nowrap; text-align: center;
 			}
-			.bar span:hover {
-				color: white;
+			.bar span:hover { color: white; }
+			.workspaceTab { color: var(--subtle); padding: 0 12px; }
+			.workspaceTab:hover { background-color: var(--hover); color: white; }
+			.tabSelected { color: white; background-color: var(--header); border-bottom: 2px solid var(--hot); font-weight: 600; }
+			#runStage { display: none; }
+			.stageMenu #runStage {
+				display: flex; align-items: center; justify-content: center; gap: 5px;
+				width: 112px; height: 23px; margin-left: auto;
+				background-color: var(--red); border: none; border-radius: var(--radius); color: white; cursor: pointer;
+				padding: 0 8px;
 			}
-			.workspaceTab {
-				border-radius: 5px 5px 0 0;
-				padding: 0 10px;
-				margin: 0 2px;
+			.stageMenu #runStage:hover { background-color: var(--red-hover); }
+			.stageMenu #runStage.busy, .stageMenu #runStage.busy:hover {
+				background-color: var(--selected); cursor: default;
 			}
-			.tabSelected {
-				background-color: #682A2D;
-				color: white;
+			@media (max-width: 1100px) {
+				.workspaceTab { padding: 0 6px; }
+				.stageMenu #runStage { display: none; }
 			}
 			.popup {
-				position: absolute;
-				display: none;
-				top: var(--ed-menu-bar-height);
-				color: #AAA;
-				width: 200px;
-				background-color: #121212;
-				border: 2px solid #AAA;
-				z-index: 90;
+				position: absolute; top: var(--ed-menu-bar-height);
+				width: 270px; max-width: 100vw; max-height: calc(100vh - var(--ed-menu-bar-height)); overflow-y: auto;
+				background-color: var(--header); border: 1px solid var(--edge);
+				border-radius: var(--radius); padding: 3px;
 			}
-			.popupEntry { background-color: #121212; }
-			.popupEntry:hover { color: white; background-color: #575757; }
-			hr {
-				background-color: #AAA;
-			}
+			.popupEntry { position: relative; width: 100%; padding: 4px 8px; line-height: 16px; cursor: pointer; }
+			.popupEntry:hover { background-color: var(--hover); color: white; }
+			.toolGroup { padding: 4px 8px 2px; color: var(--subtle); font-weight: 600; }
+			#toolsPopup .popupEntry, .toolGroup { overflow-wrap: anywhere; }
+			.shortcut { position: absolute; top: 4px; right: 8px; color: var(--subtle); pointer-events: none; }
+			hr { margin: 3px 5px; }
 		</style>
 	</head>
-	<body>
+	<body id="menu" class="{{if eq .ActiveTabID "stage"}}stageMenu{{end}}">
 		<div class="bar">
-			<img class="logo" src="editor/textures/icons/menu_bar_logo.png" data-target="logoPopup" onclick="clickLogo" />
-			<span class="menuEntry" data-target="filePopup" onclick="clickFile">File</span>
-			<span class="menuEntry" data-target="editPopup" onclick="clickEdit">Edit</span>
-			<span class="menuEntry" data-target="createPopup" onclick="clickCreate">Create</span>
-			<span class="menuEntry" data-target="helpPopup" onclick="clickHelp">Help</span>
-			<span id="tabStage" group="tabs" class="workspaceTab edPanelBgHoverable tabSelected" onclick="clickStage">Stage</span>
-			<span id="tabContent" group="tabs" class="workspaceTab edPanelBgHoverable" onclick="clickContent">Content</span>
-			<span id="tabShading" group="tabs" class="workspaceTab edPanelBgHoverable" onclick="clickShading">Shading</span>
-			<span id="tabVfx" group="tabs" class="workspaceTab edPanelBgHoverable" onclick="clickVfx">VFX</span>
-			<span id="tabAnimation" group="tabs" class="workspaceTab edPanelBgHoverable" onclick="clickAnimation">Animation</span>
-			<span id="tabUI" group="tabs" class="workspaceTab edPanelBgHoverable" onclick="clickUI">UI</span>
-			<span id="tabSettings" group="tabs" class="workspaceTab edPanelBgHoverable" onclick="clickSettings">Settings</span>
+			<img class="logo" src="editor/textures/icons/menu_bar_logo.png" data-target="logoPopup" onclick="clickLogo" onmouseenter="hoverMenuTarget" />
+			<span class="menuEntry" data-target="filePopup" onclick="clickFile" onmouseenter="hoverMenuTarget">File</span>
+			<span class="menuEntry" data-target="editPopup" onclick="clickEdit" onmouseenter="hoverMenuTarget">Edit</span>
+			<span class="menuEntry" data-target="createPopup" onclick="clickCreate" onmouseenter="hoverMenuTarget">Create</span>
+			<span class="menuEntry" data-target="viewPopup" onclick="clickView" onmouseenter="hoverMenuTarget">View</span>
+			{{if .ToolGroups}}<span class="menuEntry" data-target="toolsPopup" onclick="clickTools" onmouseenter="hoverMenuTarget">Tools</span>{{end}}
+			<span class="menuEntry" data-target="helpPopup" onclick="clickHelp" onmouseenter="hoverMenuTarget">Help</span>
+			{{range .WorkspaceTabs}}<span id="tab_{{.ID}}" data-workspace-id="{{.ID}}" group="tabs" class="workspaceTab{{if eq .ID $.ActiveTabID}} tabSelected{{end}}" onclick="clickWorkspace" onmouseenter="hoverWorkspace">{{.DisplayName}}</span>{{end}}
+			<div id="runStage" onclick="clickRunCurrentStage"><span id="runStageIcon" class="icon">&#xE037;</span><span id="runStageLabel">Run stage</span></div>
 		</div>
 		<div id="logoPopup" class="popup" onmiss="popupMiss">
 			<div class="popupEntry" onclick="clickAbout">About Kaiju Engine</div>
 			<div class="popupEntry" onclick="clickJoinMailingList">Mailing List</div>
 			<div class="popupEntry" onclick="clickCreatePluginProject">Create plugin project</div>
-			<div class="popupEntry" onclick="clickSponsors">Sponsors</div>
 			<div class="popupEntry" onclick="clickCloseEditor">Close Editor</div>
 		</div>
 		<div id="filePopup" class="popup" onmiss="popupMiss">
 			<div class="popupEntry" onclick="clickNewStage">New stage</div>
-			<div class="popupEntry" onclick="clickOpenStage">Open stage</div>
-			<div class="popupEntry" onclick="clickSaveStage">Save stage</div>
+			<div class="popupEntry" onclick="clickOpenStage">Open stage <span class="shortcut" group="menuShortcuts" data-binding="editor.openStage">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickSaveStage">Save stage <span class="shortcut" group="menuShortcuts" data-binding="editor.saveStage">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickAction" data-action="editor.saveAll">Save all <span class="shortcut" group="menuShortcuts" data-binding="editor.saveAll">&#x200B;</span></div>
 			<hr />
 			<div class="popupEntry" onclick="clickOpenCodeEditor">Open code editor</div>
+			<div class="popupEntry" id="projectEngine" onclick="clickProjectEngine">Project engine...</div>
 			<hr />
-			<div class="popupEntry" onclick="clickBuild">Build game</div>
-			<div class="popupEntry" onclick="clickBuildAndRun">Build and run game</div>
-			<div class="popupEntry" onclick="clickRunCurrentStage">Run current stage</div>
-			<hr />
-			<div class="popupEntry" onclick="clickBuildRelease">Build game (release)</div>
-			<div class="popupEntry" onclick="clickBuildAndRunRelease">Build and run game (release)</div>
-			<hr />
-			<div class="popupEntry" onclick="clickBuildAndroid">Build Android</div>
-			<div class="popupEntry" onclick="clickBuildRunAndroid">BuildRun Android</div>
+			<div class="popupEntry" id="openBuild" onclick="clickAction" data-action="editor.openBuild">Build... <span class="shortcut" group="menuShortcuts" id="buildShortcut" data-binding="editor.openBuild">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickRunCurrentStage">Run current stage <span class="shortcut" group="menuShortcuts" data-binding="editor.runCurrentStage">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickRunPlaytest" title="Run a Lua route from the project's Playtest folder">Run playtest</div>
+			<div class="popupEntry" onclick="clickAction" data-action="editor.validateAuthoring" title="Check editable materials, components, assets and Stage references. Click the status bar for details.">Validate authoring</div>
+			<div class="popupEntry" onclick="clickAction" data-action="editor.openPlaytestResults">Open playtest results</div>
 			<hr />
 			<div class="popupEntry" onclick="clickExportProject">Export project template...</div>
 		</div>
 		<div id="editPopup" class="popup" onmiss="popupMiss">
-			<div class="popupEntry" onclick="clickUndo">Undo (ctrl + z)</div>
-			<div class="popupEntry" onclick="clickRedo">Redo (ctrl + y)</div>
-			<div class="popupEntry" onclick="clickDuplicate">Duplicate (ctrl + d)</div>
+			<div class="popupEntry" onclick="clickAction" data-action="editor.openActionPalette">Action palette <span class="shortcut" group="menuShortcuts" data-binding="editor.openActionPalette">&#x200B;</span></div>
+			<hr />
+			<div class="popupEntry" onclick="clickAction" data-action="editor.undo">Undo <span class="shortcut" group="menuShortcuts" data-binding="editor.undo">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickAction" data-action="editor.redo">Redo <span class="shortcut" group="menuShortcuts" data-binding="editor.redo">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickDuplicate">Duplicate <span class="shortcut" group="menuShortcuts" data-binding="stage.duplicateSelection">&#x200B;</span></div>
 		</div>
 		<div id="createPopup" class="popup" onmiss="popupMiss">
-			<div class="popupEntry" onclick="clickCreateTemplate">Template selected (ctrl + t)</div>
-			<div class="popupEntry" onclick="clickCreateEntityData">Entity Data</div>
+			<div class="popupEntry" onclick="clickCreateTemplate">Template selected <span class="shortcut" group="menuShortcuts" data-binding="stage.createTemplate">&#x200B;</span></div>
+			<div class="popupEntry" onclick="clickCreateEntityData">Gameplay component...</div>
 			<div class="popupEntry" onclick="clickCreateHtmlUi">HTML UI</div>
+			<div class="popupEntry" onclick="clickCreateCssStylesheet">CSS Stylesheet</div>
+			<hr />
+			<div class="popupEntry" onclick="clickDistanceChain">Connect selected as distance chain</div>
+			<div class="popupEntry" onclick="clickRope">Connect selected as rope</div>
+			<div class="popupEntry" onclick="clickHingeChain">Connect selected as hinge chain</div>
+			<hr />
 			<div class="popupEntry" onclick="clickNewCamera">Camera</div>
 			<div class="popupEntry" onclick="clickNewEntity">Entity</div>
 			<div class="popupEntry" onclick="clickNewLight">Light</div>
+			<div class="popupEntry" onclick="clickAction" data-action="stage.spawnMusic">Music</div>
+			<div class="popupEntry" onclick="clickAction" data-action="stage.spawnSound">Sound</div>
+			<hr />
+			<div class="popupEntry" onclick="clickAction" data-action="stage.spawnReference">Stage Reference</div>
+			<hr />
+			<div class="popupEntry" onclick="clickCreateSphere">Sphere</div>
+			<div class="popupEntry" onclick="clickCreateCube">Cube (texturable)</div>
+			<div class="popupEntry" onclick="clickCreateCapsule">Capsule</div>
+			<div class="popupEntry" onclick="clickCreatePlane">Plane</div>
+			<div class="popupEntry" onclick="clickCreateCylinder">Cylinder</div>
+			<div class="popupEntry" onclick="clickCreateCone">Cone</div>
+			<div class="popupEntry" onclick="clickCreateArrow">Arrow</div>
 		</div>
+		<div id="viewPopup" class="popup" onmiss="popupMiss">
+			<div class="popupEntry" onclick="clickAction" data-action="stage.checkReferences">Check Stage References</div>
+			<div class="popupEntry" id="toggleGrid" onclick="clickToggleGrid">{{if .ShowGrid}}Hide Grid{{else}}Show Grid{{end}}</div>
+			<div class="popupEntry" id="viewportDisplay" onclick="clickViewportDisplay">Viewport Display</div>
+			<div class="popupEntry" onclick="clickAction" data-action="stage.audioMonitor">Game Audio Monitor</div>
+			<div class="popupEntry" onclick="clickScreenshot">Screenshot</div>
+		</div>
+		{{if .ToolGroups}}
+		<div id="toolsPopup" class="popup" onmiss="popupMiss">
+			{{range $group, $tools := .ToolGroups}}
+			<div class="toolGroup">{{$group}}</div>
+			{{range $tools}}<div class="popupEntry" data-extension="{{.ID}}" title="{{.ID}}" onclick="openExtension">{{.Label}}</div>{{end}}
+			{{end}}
+		</div>
+		{{end}}
 		<div id="helpPopup" class="popup" onmiss="popupMiss">
-			<div class="popupEntry" onclick="clickSponsors">Sponsors</div>
+			<div class="popupEntry" onclick="clickUpdates">Editor updates</div>
 			<div class="popupEntry" onclick="clickLogs">Logs</div>
 			<div class="popupEntry" onclick="clickIssues">Issues</div>
 			<div class="popupEntry" onclick="clickRepository">Repository</div>
-			<div class="popupEntry" onclick="clickJoinMailingList">Mailing List</div>
-			<div class="popupEntry" onclick="clickMailArchives">Mailing Archives</div>
+			<!-- <div class="popupEntry" onclick="clickJoinMailingList">Mailing List</div> -->
+			<!-- <div class="popupEntry" onclick="clickMailArchives">Mailing Archives</div> -->
 		</div>
 	</body>
 </html>
