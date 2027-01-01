@@ -37,12 +37,14 @@ func TestUIStudioHUDRequirements(t *testing.T) {
 	}
 }
 
+const hudScenario = `local s={name="HUD",view={width=320,height=180,dpr=1},requirements={{kind="hud",min=4.5}}}
+`
+
 const hudTrial = `local u=kaiju.ui
 local d=u.create{path="Content/UI/HUD.kui",source=[[<kui version="1">
 <style>body{margin:0;background-color:#000000}div{width:180px;height:44px;color:#ffffff;background-color:#000000}</style>
 <body key="root"><div key="score">Score</div></body></kui>]]}
-local s={name="HUD",view={width=320,height=180,dpr=1},requirements={{kind="hud",min=4.5}}}
-`
+` + hudScenario
 
 func TestUIStudioHUDSessionGuards(t *testing.T) {
 	_, o := contentProject(t)
@@ -72,6 +74,13 @@ func TestUIStudioHUDSessionVulkan(t *testing.T) {
  assert(#r.reports==2 and r.unverified==0 and r.views[1].dpr==2 and r.views[2].dpr==1)
  assert(r.reports[1].hudChecked==1 and not r.reports[1].compared)
  assert(r.passed, r.reports[1].failures[1] and r.reports[1].failures[1].message or "landscape failed")
+ u.preview{revision=d.revision}
+ `)
+	// Each resolution starts a Vulkan worker. Resume the same draft so the
+	// contrast check gets its own script deadline on slow software drivers.
+	run(t, h, `local u=kaiju.ui
+ local d=u.resume()
+ `+hudScenario+`
  local p=u.patch{revision=d.revision,edits={{op="css",selector="div",name="color",value="#222222"}}}
  local fail=u.check{revision=p.revision,scenario=s}
  assert(not fail.passed and fail.unverified==0 and fail.reports[1].failures[1].kind=="hud.contrast")
