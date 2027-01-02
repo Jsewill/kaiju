@@ -39,6 +39,9 @@ func (a *localAtlasDepth) retire(g *GPUDevice) {
 	if !a.framebuffer.IsValid() {
 		return
 	}
+	// Culled receivers can keep their descriptors until a later atlas
+	// reuses the same image view and sampler handles.
+	g.invalidateDescriptorCache()
 	old := *a
 	*a = localAtlasDepth{}
 	g.LogicalDevice.bufferTrash.enqueue(maxFramesInFlight + 1).releaseGroup = func() { old.destroy(g) }

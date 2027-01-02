@@ -171,3 +171,40 @@ func TestLocalShadowRetirement(t *testing.T) {
 		t.Fatal("shutdown must release all remaining resources exactly once")
 	}
 }
+
+func TestLocalAtlasDescriptorReuse(t *testing.T) {
+	var device GPUDevice
+	var atlas localAtlasDepth
+	var state DrawInstanceViewState
+	set := gpu_types.DescriptorSet{GpuHandle: gpu_types.GpuHandle{Handle: 1}}
+	ubo := gpu_types.Buffer{GpuHandle: gpu_types.GpuHandle{Handle: 2}}
+	bind := func() bool {
+		seed := NewDescriptorWriteSignature()
+		addTextureIdToDescriptorSignature(&seed, &atlas.depth)
+		sig := descriptorSignatureForDrawGroup(nil, nil, &state, 0,
+			device.descriptorGeneration, set, ubo, nil, seed)
+		return state.descriptorCache.ShouldWrite(0, sig)
+	}
+	atlas.framebuffer.Handle = 3
+	atlas.depth.View.Handle = 4
+	atlas.depth.Sampler.Handle = 5
+	if !bind() {
+		t.Fatal("first atlas binding did not write")
+	}
+	// Views with no local shadows retire an empty atlas every frame.
+	var empty localAtlasDepth
+	empty.retire(&device)
+	if bind() {
+		t.Fatal("empty retirement invalidated an unchanged atlas")
+	}
+
+	// A culled receiver never binds the fallback. The driver can reuse
+	// both handles by the time that receiver becomes visible again.
+	depth := atlas.depth
+	atlas.retire(&device)
+	atlas.framebuffer.Handle = 6
+	atlas.depth = depth
+	if !bind() {
+		t.Fatal("recreated atlas reused a descriptor for the retired image")
+	}
+}
